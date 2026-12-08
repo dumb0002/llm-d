@@ -20,19 +20,17 @@ env:
     # launcher with the host driver tree mounted, GKE node labels and taints.
     INFRA_PROVIDER:  { default: ocp, values: [ocp, gke] }
 
-    # Node that hosts every requester and launcher pod (components/single-node).
-    # Empty selects the first node with at least 2 allocatable nvidia.com/gpu,
-    # one per requester replica.
-    FMA_NODE:        { default: "" }
+    # Node that hosts every requester and launcher pod (components/single-node);
+    # it needs at least 2 allocatable nvidia.com/gpu, one per requester replica.
+    # Marked sensitive so the README placeholder stays out of CI; unset, the
+    # `node` deploy step selects the first node with at least 2 such GPUs.
+    FMA_NODE:        { default: "<add-your-cluster-node>", sensitive: true }
 
     # VERIFICATION
     CURL_TEST_IMAGE: { default: "cfmanteiga/alpine-bash-curl-jq:latest" }
-
-    # BENCHMARK
-    BENCHMARK_REF: main
-    HARNESS:       nop
-    WORKLOAD:      nop.yaml
-    GATEWAY_CLASS: { default: epponly, values: [epponly, gke, agentgateway, istio] }
+    # Parent directory for the log files the `logs` verification step writes;
+    # each run writes into a new timestamped subdirectory.
+    FMA_LOG_DIR:     { default: "${HOME}/fma-logs" }
 
   source: ["${REPO_ROOT}/guides/env.sh"]
 
@@ -92,7 +90,7 @@ deploy:
   # other node first so exactly one node carries it.
   node:
     - run: |
-        if [ -z "${FMA_NODE}" ]; then
+        if [ -z "${FMA_NODE:-}" ]; then
           FMA_NODE=$(kubectl get nodes \
             -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' \
             | awk '$2 >= 2 { print $1; exit }')
@@ -131,53 +129,37 @@ verify:
             --env="MODEL=${MODEL}" \
             -- /bin/sh -c 'curl -sS -X POST "http://${IP}:8000/v1/completions" -H "Content-Type: application/json" -d "{\"model\": \"${MODEL}\", \"prompt\": \"How are you today?\"}"'
     logs:
-      # Dual-pods controller: binding requesters to launchers, creating vLLM
-      # instances, and sleep/wake decisions.
+      # Saves the logs of every FMA pod into ${FMA_LOG_DIR}/<timestamp>/:
+      #   <controller>.log                  dual-pods controller, launcher populator
+      #   <requester-pod>.log               requester (probes, admin API, TCP proxy)
+      #   <launcher-pod>.launcher.log       launcher process (inference-server container)
+      #   <launcher-pod>.state-change-reflector.log
+      #   <launcher-pod>.vllm-<id>.log      each vLLM instance, from the launcher API
       - run: |
-          kubectl logs deployment/${FMA_CHART_INSTANCE_NAME}-dual-pods-controller \
-            -n ${NAMESPACE} --tail=200
-      # Launcher pods: the launcher process (inference-server container) and the
-      # state-change-reflector sidecar that mirrors serving state onto the pod.
-      - run: |
+          LOG_DIR="${FMA_LOG_DIR}/$(date +%Y%m%d-%H%M%S)"
+          mkdir -p "${LOG_DIR}"
+          for ctrl in dual-pods-controller launcher-populator; do
+            kubectl logs deployment/${FMA_CHART_INSTANCE_NAME}-${ctrl} -n ${NAMESPACE} \
+              > "${LOG_DIR}/${ctrl}.log"
+          done
+          for pod in $(kubectl get pods -l app=fma-requester -n ${NAMESPACE} \
+              -o jsonpath='{.items[*].metadata.name}'); do
+            kubectl logs ${pod} -n ${NAMESPACE} -c requester > "${LOG_DIR}/${pod}.log"
+          done
           for pod in $(kubectl get pods -l app.kubernetes.io/component=launcher \
               -n ${NAMESPACE} -o jsonpath='{.items[*].metadata.name}'); do
-            echo "== ${pod} (node $(kubectl get pod ${pod} -n ${NAMESPACE} -o jsonpath='{.spec.nodeName}')) =="
-            kubectl logs ${pod} -n ${NAMESPACE} -c inference-server --tail=200
-            kubectl logs ${pod} -n ${NAMESPACE} -c state-change-reflector --tail=50
+            kubectl logs ${pod} -n ${NAMESPACE} -c inference-server > "${LOG_DIR}/${pod}.launcher.log"
+            kubectl logs ${pod} -n ${NAMESPACE} -c state-change-reflector \
+              > "${LOG_DIR}/${pod}.state-change-reflector.log"
+            for id in $(kubectl exec ${pod} -n ${NAMESPACE} -c inference-server -- python3 -c \
+                'import json, urllib.request; print("\n".join(json.load(urllib.request.urlopen("http://localhost:8001/v2/vllm/instances?detail=false"))["instance_ids"]))'); do
+              kubectl exec ${pod} -n ${NAMESPACE} -c inference-server -- python3 -c \
+                'import sys, urllib.request; sys.stdout.buffer.write(urllib.request.urlopen("http://localhost:8001/v2/vllm/instances/" + sys.argv[1] + "/log").read())' \
+                "${id}" > "${LOG_DIR}/${pod}.vllm-${id}.log"
+            done
           done
-      # vLLM instances: each launcher keeps every vLLM child process's log and
-      # serves it from its API on port 8001.
-      - run: |
-          LAUNCHER_IPS=$(kubectl get pods -l app.kubernetes.io/component=launcher \
-            -n ${NAMESPACE} -o jsonpath='{.items[*].status.podIP}')
-          kubectl run fma-vllm-logs --rm -i --restart=Never \
-            --image=${CURL_TEST_IMAGE} \
-            --namespace="${NAMESPACE}" \
-            --env="LAUNCHER_IPS=${LAUNCHER_IPS}" \
-            -- /bin/sh -c 'for ip in ${LAUNCHER_IPS}; do for id in $(curl -sS "http://${ip}:8001/v2/vllm/instances?detail=false" | jq -r ".instance_ids[]"); do echo "== launcher ${ip} instance ${id} =="; curl -sS -H "Range: bytes=-20000" "http://${ip}:8001/v2/vllm/instances/${id}/log"; echo; done; done'
-
-benchmark:
-  setup:
-    - run: |
-        curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/${BENCHMARK_REF}/install.sh | bash
-        cd llm-d-benchmark
-        source .venv/bin/activate
-        llmdbenchmark --version
-  endpoint:
-    standalone:
-      - run: export ENDPOINT_URL="http://$(kubectl get pods -l app=fma-requester -n ${NAMESPACE} -o jsonpath='{.items[0].status.podIP}'):8000"
-  execute:
-    - run: |
-        llmdbenchmark \
-          --spec           guides/${GUIDE_NAME} \
-          run \
-          --endpoint-url   "${ENDPOINT_URL}" \
-          --gateway-class  "${GATEWAY_CLASS}" \
-          --model          "${MODEL}" \
-          --namespace      "${NAMESPACE}" \
-          --harness        "${HARNESS}" \
-          --workload       "${WORKLOAD}" \
-          --analyze
+          echo "FMA logs saved to ${LOG_DIR}:"
+          ls -l "${LOG_DIR}"
 
 cleanup:
   # Order matters. Delete the model-server CRs and the requester Deployment

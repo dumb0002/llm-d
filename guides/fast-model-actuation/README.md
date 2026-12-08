@@ -75,12 +75,15 @@ export FMA_VERSION=0.9.0
 export FMA_CHART_INSTANCE_NAME=fma
 export MODEL=Qwen/Qwen3-0.6B
 export INFRA_PROVIDER=ocp # options: ocp, gke
-export FMA_NODE=
+```
+<!-- llm-d-cicd:skip start -->
+```bash
+export FMA_NODE=<add-your-cluster-node>
+```
+<!-- llm-d-cicd:skip end -->
+```bash
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
-export BENCHMARK_REF=main
-export HARNESS=nop
-export WORKLOAD=nop.yaml
-export GATEWAY_CLASS=epponly # options: epponly, gke, agentgateway, istio
+export FMA_LOG_DIR=${HOME}/fma-logs
 ```
 <!-- guide:env.static end -->
 
@@ -169,11 +172,11 @@ kubectl wait --for=condition=available --timeout=120s \
 
 Every requesting pod and launcher pod runs on one node. The platform overlay includes the [single-node component](./components/single-node/kustomization.yaml), which adds `llm-d.ai/fma-node: "true"` to the requester `Deployment`'s `nodeSelector` and to the `LauncherPopulationPolicy` node selector. The FMA controllers place each launcher on the node of the requester it serves, or on a node the `LauncherPopulationPolicy` matches, so no launcher lands elsewhere.
 
-This step labels the node named by `FMA_NODE`, or, when `FMA_NODE` is empty, the first node with at least 2 allocatable `nvidia.com/gpu` (one per requester replica). The label is removed from every other node first:
+This step labels the node named by `FMA_NODE`. Set it to a node with at least 2 allocatable `nvidia.com/gpu` (one per requester replica); when `FMA_NODE` is unset or empty, the step selects the first such node. The label is removed from every other node first:
 
 <!-- guide:deploy.node start -->
 ```bash
-if [ -z "${FMA_NODE}" ]; then
+if [ -z "${FMA_NODE:-}" ]; then
   FMA_NODE=$(kubectl get nodes \
     -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' \
     | awk '$2 >= 2 { print $1; exit }')
@@ -248,79 +251,49 @@ kubectl run curl-test --rm -i --restart=Never \
 ```
 <!-- guide:verify.tests.request end -->
 
-### 3. Inspect the FMA Logs
+### 3. Save the FMA Logs
 
-The dual-pods controller logs how it binds each requester to a launcher, creates vLLM instances, and puts them to sleep or wakes them:
+This step writes the logs of every FMA pod into a new timestamped directory under `FMA_LOG_DIR`, for review after the run:
+
+| File | Contents |
+| ---- | -------- |
+| `dual-pods-controller.log` | Binding each requester to a launcher, creating vLLM instances, sleep/wake decisions |
+| `launcher-populator.log` | Creating and deleting launcher pods per the `LauncherPopulationPolicy` |
+| `<requester-pod>.log` | Requester probes, admin API, and TCP proxy |
+| `<launcher-pod>.launcher.log` | Launcher process (`inference-server` container) |
+| `<launcher-pod>.state-change-reflector.log` | Sidecar that mirrors serving state onto the launcher pod |
+| `<launcher-pod>.vllm-<id>.log` | Each vLLM instance in that launcher |
+
+A launcher runs each vLLM instance as a child process, so vLLM's output is not in the container log; the step reads it from the launcher API on port 8001 (`GET /v2/vllm/instances` for the instance IDs, `GET /v2/vllm/instances/{id}/log` for the log, up to 1 MB).
 
 <!-- guide:verify.tests.logs start -->
 ```bash
-kubectl logs deployment/${FMA_CHART_INSTANCE_NAME}-dual-pods-controller \
-  -n ${NAMESPACE} --tail=200
-
+LOG_DIR="${FMA_LOG_DIR}/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "${LOG_DIR}"
+for ctrl in dual-pods-controller launcher-populator; do
+  kubectl logs deployment/${FMA_CHART_INSTANCE_NAME}-${ctrl} -n ${NAMESPACE} \
+    > "${LOG_DIR}/${ctrl}.log"
+done
+for pod in $(kubectl get pods -l app=fma-requester -n ${NAMESPACE} \
+    -o jsonpath='{.items[*].metadata.name}'); do
+  kubectl logs ${pod} -n ${NAMESPACE} -c requester > "${LOG_DIR}/${pod}.log"
+done
 for pod in $(kubectl get pods -l app.kubernetes.io/component=launcher \
     -n ${NAMESPACE} -o jsonpath='{.items[*].metadata.name}'); do
-  echo "== ${pod} (node $(kubectl get pod ${pod} -n ${NAMESPACE} -o jsonpath='{.spec.nodeName}')) =="
-  kubectl logs ${pod} -n ${NAMESPACE} -c inference-server --tail=200
-  kubectl logs ${pod} -n ${NAMESPACE} -c state-change-reflector --tail=50
+  kubectl logs ${pod} -n ${NAMESPACE} -c inference-server > "${LOG_DIR}/${pod}.launcher.log"
+  kubectl logs ${pod} -n ${NAMESPACE} -c state-change-reflector \
+    > "${LOG_DIR}/${pod}.state-change-reflector.log"
+  for id in $(kubectl exec ${pod} -n ${NAMESPACE} -c inference-server -- python3 -c \
+      'import json, urllib.request; print("\n".join(json.load(urllib.request.urlopen("http://localhost:8001/v2/vllm/instances?detail=false"))["instance_ids"]))'); do
+    kubectl exec ${pod} -n ${NAMESPACE} -c inference-server -- python3 -c \
+      'import sys, urllib.request; sys.stdout.buffer.write(urllib.request.urlopen("http://localhost:8001/v2/vllm/instances/" + sys.argv[1] + "/log").read())' \
+      "${id}" > "${LOG_DIR}/${pod}.vllm-${id}.log"
+  done
 done
-
-LAUNCHER_IPS=$(kubectl get pods -l app.kubernetes.io/component=launcher \
-  -n ${NAMESPACE} -o jsonpath='{.items[*].status.podIP}')
-kubectl run fma-vllm-logs --rm -i --restart=Never \
-  --image=${CURL_TEST_IMAGE} \
-  --namespace="${NAMESPACE}" \
-  --env="LAUNCHER_IPS=${LAUNCHER_IPS}" \
-  -- /bin/sh -c 'for ip in ${LAUNCHER_IPS}; do for id in $(curl -sS "http://${ip}:8001/v2/vllm/instances?detail=false" | jq -r ".instance_ids[]"); do echo "== launcher ${ip} instance ${id} =="; curl -sS -H "Range: bytes=-20000" "http://${ip}:8001/v2/vllm/instances/${id}/log"; echo; done; done'
+echo "FMA logs saved to ${LOG_DIR}:"
+ls -l "${LOG_DIR}"
 ```
 <!-- guide:verify.tests.logs end -->
-
-The second command prints, for each launcher pod, the launcher process (`inference-server` container) and the `state-change-reflector` sidecar, which mirrors serving state onto the pod. A launcher runs each vLLM instance as a child process, so vLLM's own output is not in the container log. The third command fetches it from the launcher API on port 8001 (`GET /v2/vllm/instances` lists instance IDs and `GET /v2/vllm/instances/{id}/log` returns the last 20 kB of that instance's log). Add `-f` to a `kubectl logs` command to follow it.
-
-## Benchmarking
-
-This guide uses [`llmdbenchmark`](https://github.com/llm-d/llm-d-benchmark) — the supported standard CLI for llm-d performance benchmarking. It defaults to the `nop` harness (which stands the stack up and validates it end-to-end without driving a synthetic load); the richer, FMA-specific experimentation workflow lives in [`llm-d-benchmark`](https://github.com/llm-d/llm-d-benchmark) itself.
-
-> [!IMPORTANT]
-> The Benchmarking section below contains only the **fast-model-actuation-specific commands** needed to drive the stack you just deployed — for everything else (and especially when something goes wrong), start at [`docs/operations/validation/benchmark.md`](../../docs/operations/validation/benchmark.md).
-
-### 1. Install the CLI
-
-<!-- guide:benchmark.setup start -->
-```bash
-curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/${BENCHMARK_REF}/install.sh | bash
-cd llm-d-benchmark
-source .venv/bin/activate
-llmdbenchmark --version
-```
-<!-- guide:benchmark.setup end -->
-
-> [!NOTE]
-> Subsequent `llmdbenchmark` commands assume you are inside the `llm-d-benchmark` repo directory with the `venv` activated. If you open a new shell, re-run the commands above.
-
-### 2. Resolve the endpoint of the stack you just deployed
-
-<!-- guide:benchmark.endpoint.standalone start -->
-```bash
-export ENDPOINT_URL="http://$(kubectl get pods -l app=fma-requester -n ${NAMESPACE} -o jsonpath='{.items[0].status.podIP}'):8000"
-```
-<!-- guide:benchmark.endpoint.standalone end -->
-
-### 3. Run the benchmark
-
-<!-- guide:benchmark.execute start -->
-```bash
-llmdbenchmark \
-  --spec           guides/${GUIDE_NAME} \
-  run \
-  --endpoint-url   "${ENDPOINT_URL}" \
-  --gateway-class  "${GATEWAY_CLASS}" \
-  --model          "${MODEL}" \
-  --namespace      "${NAMESPACE}" \
-  --harness        "${HARNESS}" \
-  --workload       "${WORKLOAD}" \
-  --analyze
-```
-<!-- guide:benchmark.execute end -->
 
 ## Cleanup
 
