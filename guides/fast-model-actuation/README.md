@@ -75,6 +75,7 @@ export FMA_VERSION=0.9.0
 export FMA_CHART_INSTANCE_NAME=fma
 export MODEL=Qwen/Qwen3-0.6B
 export INFRA_PROVIDER=ocp # options: ocp, gke
+export HF_HOME=/tmp/hf_cache
 ```
 <!-- llm-d-cicd:skip start -->
 ```bash
@@ -195,7 +196,9 @@ The apply goes through the platform overlay selected by `INFRA_PROVIDER` (`platf
 
 <!-- guide:deploy.modelserver start -->
 ```bash
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/${GUIDE_NAME}/platform/${INFRA_PROVIDER}
+kubectl kustomize ${REPO_ROOT}/guides/${GUIDE_NAME}/platform/${INFRA_PROVIDER} \
+  | sed "s|^\( *HF_HOME:\).*|\1 \"${HF_HOME}\"|" \
+  | kubectl apply -n ${NAMESPACE} -f -
 
 kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
 ```
@@ -205,7 +208,7 @@ kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
 > This guide uses [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) which is publicly accessible and does not require a HuggingFace token. For gated models, you would need to mount the token via a different mechanism (FMA's ISC does not support `secretKeyRef`).
 
 > [!NOTE]
-> `HF_HOME` points at `/tmp/hf_cache`, which is ephemeral node storage. This keeps the guide self-contained, but every fresh launcher re-downloads the model weights and re-runs `torch.compile`. For production — or any repeated benchmarking — back `HF_HOME` with a shared, persistent volume (a PVC, e.g. `ReadWriteMany`) so model weights and compiled graphs persist across launcher pods and are not recomputed on each start.
+> `HF_HOME` (default `/tmp/hf_cache`) sets the Hugging Face cache directory inside the launcher container; the deploy command substitutes it into the `InferenceServerConfig`. The default is ephemeral node storage. This keeps the guide self-contained, but every fresh launcher re-downloads the model weights and re-runs `torch.compile`. For production — or any repeated benchmarking — back `HF_HOME` with a shared, persistent volume (a PVC, e.g. `ReadWriteMany`) so model weights and compiled graphs persist across launcher pods and are not recomputed on each start.
 
 > [!NOTE]
 > The launcher pod does **not** request GPU resources from the Kubernetes scheduler or device plugin. Instead, the FMA controller sets `CUDA_VISIBLE_DEVICES` to point to the GPU reserved by the corresponding requesting pod, giving the launcher direct access to that GPU via the CUDA runtime. The `runtimeClassName: nvidia` is required on platforms (e.g., OpenShift) where GPU driver libraries are injected via the runtime class rather than the device plugin resource request.

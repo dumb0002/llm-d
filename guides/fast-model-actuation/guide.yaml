@@ -20,6 +20,11 @@ env:
     # launcher with the host driver tree mounted, GKE node labels and taints.
     INFRA_PROVIDER:  { default: ocp, values: [ocp, gke] }
 
+    # Hugging Face cache directory inside the launcher container, where vLLM
+    # downloads the model. Substituted into the InferenceServerConfig's
+    # env_vars at deploy time; the path must be writable in the launcher.
+    HF_HOME:         { default: "/tmp/hf_cache" }
+
     # Node that hosts every requester and launcher pod (components/single-node);
     # it needs an allocatable nvidia.com/gpu for the requester pod.
     # Marked sensitive so the README placeholder stays out of CI; unset, the
@@ -106,7 +111,9 @@ deploy:
   # which can take longer than five minutes on a node that has not run FMA before.
   modelserver:
     - run: |
-        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/${GUIDE_NAME}/platform/${INFRA_PROVIDER}
+        kubectl kustomize ${REPO_ROOT}/guides/${GUIDE_NAME}/platform/${INFRA_PROVIDER} \
+          | sed "s|^\( *HF_HOME:\).*|\1 \"${HF_HOME}\"|" \
+          | kubectl apply -n ${NAMESPACE} -f -
 
         kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
 

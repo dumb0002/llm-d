@@ -9,5 +9,6 @@ spec:
     options: "--model Qwen/Qwen3-0.6B --enable-sleep-mode --gpu-memory-utilization 0.9"
     env_vars:
       VLLM_LOGGING_LEVEL: "INFO"
+      # The base guide replaces this value with ${HF_HOME} at deploy time.
       HF_HOME: "/tmp/hf_cache"
   launcherConfigName: "fma-launcher"
