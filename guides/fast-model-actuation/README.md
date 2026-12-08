@@ -41,9 +41,9 @@ For more details see [the FMA repo README](https://github.com/llm-d-incubation/l
 | Parameter               | Value                                                         |
 | ----------------------- | ------------------------------------------------------------- |
 | Model                   | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)  |
-| Requesting pod replicas | 2                                                             |
+| Requesting pod replicas | 1                                                             |
 | Launcher count          | 1 (per matching node)                                         |
-| Placement               | Single node (`llm-d.ai/fma-node=true`, at least 2 GPUs)       |
+| Placement               | Single node (`llm-d.ai/fma-node=true`, at least 1 GPU)        |
 | GPUs per requesting pod | 1                                                             |
 | Router                  | None; clients call a requester pod's TCP proxy (port 8000)    |
 
@@ -172,16 +172,16 @@ kubectl wait --for=condition=available --timeout=120s \
 
 Every requesting pod and launcher pod runs on one node. The platform overlay includes the [single-node component](./components/single-node/kustomization.yaml), which adds `llm-d.ai/fma-node: "true"` to the requester `Deployment`'s `nodeSelector` and to the `LauncherPopulationPolicy` node selector. The FMA controllers place each launcher on the node of the requester it serves, or on a node the `LauncherPopulationPolicy` matches, so no launcher lands elsewhere.
 
-This step labels the node named by `FMA_NODE`. Set it to a node with at least 2 allocatable `nvidia.com/gpu` (one per requester replica); when `FMA_NODE` is unset or empty, the step selects the first such node. The label is removed from every other node first:
+This step labels the node named by `FMA_NODE`. Set it to a node with an allocatable `nvidia.com/gpu` for the requester pod; when `FMA_NODE` is unset or empty, the step selects the first such node. The label is removed from every other node first:
 
 <!-- guide:deploy.node start -->
 ```bash
 if [ -z "${FMA_NODE:-}" ]; then
   FMA_NODE=$(kubectl get nodes \
     -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' \
-    | awk '$2 >= 2 { print $1; exit }')
+    | awk '$2 >= 1 { print $1; exit }')
 fi
-echo "FMA node: ${FMA_NODE:?no node with at least 2 allocatable nvidia.com/gpu; set FMA_NODE}"
+echo "FMA node: ${FMA_NODE:?no node with an allocatable nvidia.com/gpu; set FMA_NODE}"
 kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
 kubectl label node "${FMA_NODE}" llm-d.ai/fma-node=true --overwrite
 ```
@@ -218,15 +218,15 @@ kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
 
 You should see:
 
-- 2 requesting pods (`fma-requester-*`) in `Ready` state
+- 1 requesting pod (`fma-requester-*`) in `Ready` state
 - Launcher pods in `Running` state, all on the FMA node
 - FMA controller pods
 
 ## Verification
 
-### 1. Get the IP of a Requester Pod
+### 1. Get the IP of the Requester Pod
 
-Each requester pod runs the FMA TCP proxy on port 8000, forwarding to the vLLM instance bound to that requester. This takes the first requester pod; use `{.items[1].status.podIP}` for the second:
+The requester pod runs the FMA TCP proxy on port 8000, forwarding to the vLLM instance bound to it:
 
 <!-- guide:verify.endpoint.standalone start -->
 ```bash
@@ -329,8 +329,3 @@ kubectl delete crd inferenceserverconfigs.fma.llm-d.ai launcherconfigs.fma.llm-d
 ```
 <!-- llm-d-cicd:skip end -->
 <!-- guide:cleanup end -->
-
-## Related
-
-- [Fast Model Actuation + KEDA](./fast-model-actuation-keda/README.md): scale-from-zero autoscaling of FMA requesters on EPP flow-control metrics.
-- [FMA repository](https://github.com/llm-d-incubation/llm-d-fast-model-actuation): controllers, CRDs and design docs.

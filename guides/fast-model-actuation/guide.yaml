@@ -21,9 +21,9 @@ env:
     INFRA_PROVIDER:  { default: ocp, values: [ocp, gke] }
 
     # Node that hosts every requester and launcher pod (components/single-node);
-    # it needs at least 2 allocatable nvidia.com/gpu, one per requester replica.
+    # it needs an allocatable nvidia.com/gpu for the requester pod.
     # Marked sensitive so the README placeholder stays out of CI; unset, the
-    # `node` deploy step selects the first node with at least 2 such GPUs.
+    # `node` deploy step selects the first node with an allocatable GPU.
     FMA_NODE:        { default: "<add-your-cluster-node>", sensitive: true }
 
     # VERIFICATION
@@ -93,9 +93,9 @@ deploy:
         if [ -z "${FMA_NODE:-}" ]; then
           FMA_NODE=$(kubectl get nodes \
             -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' \
-            | awk '$2 >= 2 { print $1; exit }')
+            | awk '$2 >= 1 { print $1; exit }')
         fi
-        echo "FMA node: ${FMA_NODE:?no node with at least 2 allocatable nvidia.com/gpu; set FMA_NODE}"
+        echo "FMA node: ${FMA_NODE:?no node with an allocatable nvidia.com/gpu; set FMA_NODE}"
         kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
         kubectl label node "${FMA_NODE}" llm-d.ai/fma-node=true --overwrite
 
