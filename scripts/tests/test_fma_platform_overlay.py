@@ -1,11 +1,15 @@
 """Render regression for the Fast Model Actuation guides' platform overlays.
 
-platform/<INFRA_PROVIDER> is what the guides apply (README step 5). `ocp` must
-be a passthrough of modelserver/; `gke` must carry exactly the GKE component's
-adaptations: no nvidia RuntimeClass, a privileged launcher with the host driver
-tree and /dev mounted, the GPU taint toleration, and the GKE GPU node label on
-the LauncherPopulationPolicy. Both FMA guides compose the same GKE component
-and are covered here.
+platform/<INFRA_PROVIDER> is what the guides apply. Apart from the base
+guide's single-node component, `ocp` must be a passthrough of modelserver/ and
+`gke` must carry exactly the GKE component's adaptations: no nvidia RuntimeClass,
+a privileged launcher with the host driver tree and /dev mounted, the GPU taint
+toleration, and the GKE GPU node label on the LauncherPopulationPolicy. Both FMA
+guides compose the same GKE component and are covered here.
+
+The base guide's overlays also compose components/single-node, which adds the
+`llm-d.ai/fma-node: "true"` label to the requester Deployment's nodeSelector and
+to the LauncherPopulationPolicy's node selector, on both providers.
 """
 
 from pathlib import Path
@@ -20,6 +24,9 @@ GUIDES = {
     "fma": FMA_DIR,
     "fma-keda": FMA_DIR / "fast-model-actuation-keda",
 }
+# Guides whose platform overlays compose components/single-node.
+SINGLE_NODE_GUIDES = {"fma"}
+SINGLE_NODE_LABEL = "llm-d.ai/fma-node"
 
 
 def _render(path: Path) -> list[dict]:
@@ -38,15 +45,29 @@ def _by_kind(docs: list[dict], kind: str) -> dict:
     return next(x for x in docs if x.get("kind") == kind)
 
 
+def _render_platform(guide: str, provider: str) -> list[dict]:
+    """Render platform/<provider> with the single-node additions stripped, so
+    the remaining objects can be compared with the passthrough/GKE invariants."""
+    docs = _render(GUIDES[guide] / "platform" / provider)
+    if guide not in SINGLE_NODE_GUIDES:
+        return docs
+    requester = _by_kind(docs, "Deployment")["spec"]["template"]["spec"]
+    assert requester.pop("nodeSelector") == {SINGLE_NODE_LABEL: "true"}
+    match = _by_kind(docs, "LauncherPopulationPolicy")["spec"][
+        "enhancedNodeSelector"]["labelSelector"]["matchLabels"]
+    assert match.pop(SINGLE_NODE_LABEL) == "true"
+    return docs
+
+
 @pytest.mark.parametrize("guide", sorted(GUIDES))
 def test_ocp_platform_is_a_passthrough(guide):
     base = GUIDES[guide]
-    assert _render(base / "platform/ocp") == _render(base / "modelserver")
+    assert _render_platform(guide, "ocp") == _render(base / "modelserver")
 
 
 @pytest.mark.parametrize("guide", sorted(GUIDES))
 def test_gke_platform_adapts_launcher_and_lpp(guide):
-    docs = _render(GUIDES[guide] / "platform/gke")
+    docs = _render_platform(guide, "gke")
     assert sorted(x["kind"] for x in docs) == sorted(
         x["kind"] for x in _render(GUIDES[guide] / "modelserver")
     )
@@ -72,11 +93,26 @@ def test_gke_platform_adapts_launcher_and_lpp(guide):
 def test_gke_platform_leaves_every_other_object_untouched(guide):
     patched = {"LauncherConfig", "LauncherPopulationPolicy"}
 
-    def others(path: Path) -> list[dict]:
-        return [x for x in _render(path) if x["kind"] not in patched]
+    def others(docs: list[dict]) -> list[dict]:
+        return [x for x in docs if x["kind"] not in patched]
 
-    base = GUIDES[guide]
-    assert others(base / "platform/gke") == others(base / "modelserver")
+    assert others(_render_platform(guide, "gke")) == others(
+        _render(GUIDES[guide] / "modelserver")
+    )
+
+
+@pytest.mark.parametrize("provider", ["ocp", "gke"])
+def test_single_node_component_pins_requester_and_lpp(provider):
+    """The base guide confines requesters, and through them and the LPP every
+    launcher, to the node labelled llm-d.ai/fma-node=true."""
+    docs = _render(GUIDES["fma"] / "platform" / provider)
+    requester = _by_kind(docs, "Deployment")["spec"]["template"]["spec"]
+    assert requester["nodeSelector"] == {SINGLE_NODE_LABEL: "true"}
+    match = _by_kind(docs, "LauncherPopulationPolicy")["spec"][
+        "enhancedNodeSelector"]["labelSelector"]["matchLabels"]
+    assert match[SINGLE_NODE_LABEL] == "true"
+    gpu_label = {"ocp": "nvidia.com/gpu.present", "gke": "cloud.google.com/gke-gpu"}
+    assert match[gpu_label[provider]] == "true"
 
 
 @pytest.mark.parametrize("guide", sorted(GUIDES))

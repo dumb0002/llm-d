@@ -43,12 +43,13 @@ For more details see [the FMA repo README](https://github.com/llm-d-incubation/l
 | Model                   | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)  |
 | Requesting pod replicas | 2                                                             |
 | Launcher count          | 1 (per matching node)                                         |
+| Placement               | Single node (`llm-d.ai/fma-node=true`, at least 2 GPUs)       |
 | GPUs per requesting pod | 1                                                             |
-| Router                  | llm-d-router-standalone                                      |
+| Router                  | None; clients call a requester pod's TCP proxy (port 8000)    |
 
 ## Prerequisites
 
-This guide assumes you have a Kubernetes cluster with GPU nodes and the [llm-d router](../../guides/recipes/router/README.md) infrastructure available. If you are starting from an existing llm-d deployment, the Gateway API Inference Extension CRDs may already be installed and you can skip that step.
+This guide assumes you have a Kubernetes cluster with GPU nodes. It deploys no llm-d router: each requester pod serves inference through the FMA TCP proxy on port 8000, which forwards to the vLLM instance bound to it.
 
 - Have the [proper client tools installed on your local system](../../helpers/client-setup/README.md) to use this guide.
 
@@ -70,10 +71,11 @@ git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANC
 export REPO_ROOT=$(realpath $(git rev-parse --show-toplevel))
 export GUIDE_NAME=fast-model-actuation
 export NAMESPACE=llm-d-fast-model-actuation
-export FMA_VERSION=0.8.0
+export FMA_VERSION=0.9.0
 export FMA_CHART_INSTANCE_NAME=fma
 export MODEL=Qwen/Qwen3-0.6B
 export INFRA_PROVIDER=ocp # options: ocp, gke
+export FMA_NODE=
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
 export BENCHMARK_REF=main
 export HARNESS=nop
@@ -82,7 +84,7 @@ export GATEWAY_CLASS=epponly # options: epponly, gke, agentgateway, istio
 ```
 <!-- guide:env.static end -->
 
-- Source the common guide environment variables (`GAIE_VERSION`, `ROUTER_CHART_VERSION`, `ROUTER_STANDALONE_CHART`, …):
+- Source the common guide environment variables:
 
 <!-- guide:env.source start -->
 ```bash
@@ -92,15 +94,6 @@ source ${REPO_ROOT}/guides/env.sh
 
 > [!NOTE]
 > Some environment variables are common amongst guides. Inspect the file sourced above so the rest of the guide makes sense.
-
-- Install the Gateway API Inference Extension CRDs:
-
-<!-- guide:prerequisites.gaie start -->
-```bash
-# GAIE_URL is automatically calculated from GAIE_VERSION at ${REPO_ROOT}/guides/env.sh
-kubectl apply -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/${GAIE_URL}/v1-manifests.yaml
-```
-<!-- guide:prerequisites.gaie end -->
 
 - Create a target namespace for the installation:
 
@@ -172,23 +165,30 @@ kubectl wait --for=condition=available --timeout=120s \
 ```
 <!-- guide:deploy.fma_controllers end -->
 
-### 4. Deploy the llm-d Router
+### 4. Select the FMA Node
 
-<!-- guide:deploy.standalone start -->
+Every requesting pod and launcher pod runs on one node. The platform overlay includes the [single-node component](./components/single-node/kustomization.yaml), which adds `llm-d.ai/fma-node: "true"` to the requester `Deployment`'s `nodeSelector` and to the `LauncherPopulationPolicy` node selector. The FMA controllers place each launcher on the node of the requester it serves, or on a node the `LauncherPopulationPolicy` matches, so no launcher lands elsewhere.
+
+This step labels the node named by `FMA_NODE`, or, when `FMA_NODE` is empty, the first node with at least 2 allocatable `nvidia.com/gpu` (one per requester replica). The label is removed from every other node first:
+
+<!-- guide:deploy.node start -->
 ```bash
-helm install ${GUIDE_NAME} \
-  ${ROUTER_STANDALONE_CHART} \
-  -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
-  -f ${REPO_ROOT}/guides/${GUIDE_NAME}/router/${GUIDE_NAME}.values.yaml \
-  -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
+if [ -z "${FMA_NODE}" ]; then
+  FMA_NODE=$(kubectl get nodes \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' \
+    | awk '$2 >= 2 { print $1; exit }')
+fi
+echo "FMA node: ${FMA_NODE:?no node with at least 2 allocatable nvidia.com/gpu; set FMA_NODE}"
+kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
+kubectl label node "${FMA_NODE}" llm-d.ai/fma-node=true --overwrite
 ```
-<!-- guide:deploy.standalone end -->
+<!-- guide:deploy.node end -->
 
 ### 5. Deploy the Model Server (Dual Pods)
 
 Apply the FMA custom resources — `InferenceServerConfig`, `LauncherConfig`, and `LauncherPopulationPolicy` (which define the model to serve, the launcher pod template, and how many launchers to place) — **together with** the server-requesting pods that reserve GPUs and trigger model loading. The requester `Deployment` is included as a resource of `modelserver/kustomization.yaml` (via `../requester`), so a single apply stands up both halves of the dual-pods design. A `Deployment` is used for the requesters (rather than a bare `ReplicaSet`) so they integrate cleanly with autoscalers such as the Workload Variant Autoscaler (WVA).
 
-The apply goes through the platform overlay selected by `INFRA_PROVIDER` (`platform/ocp` is a passthrough of `modelserver/`; `platform/gke` layers on the [GKE component](./components/gke/kustomization.yaml), see the note below):
+The apply goes through the platform overlay selected by `INFRA_PROVIDER` (`platform/ocp` adds the single-node component to `modelserver/`; `platform/gke` also layers on the [GKE component](./components/gke/kustomization.yaml), see the note below):
 
 <!-- guide:deploy.modelserver start -->
 ```bash
@@ -211,33 +211,31 @@ kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
 > **GKE** (`INFRA_PROVIDER=gke`) has no `nvidia` RuntimeClass: the GKE device plugin only injects drivers and device nodes into containers that *request* `nvidia.com/gpu`. The `platform/gke` overlay therefore runs the launcher **privileged**, with the host driver tree (`/home/kubernetes/bin/nvidia`) and `/dev` bind-mounted — the same posture as GKE's own `nvidia-gpu-device-plugin` DaemonSet — and tolerates the `nvidia.com/gpu=present:NoSchedule` taint GKE puts on GPU nodes. Requires a GKE **Standard** cluster (Autopilot rejects privileged pods).
 
 > [!NOTE]
-> `launcherCount` is **per matching node**. Setting `launcherCount: 1` creates one launcher pod on each node that has `nvidia.com/gpu.present: "true"` (on GKE, `cloud.google.com/gke-gpu: "true"`, since GKE does not run GPU Feature Discovery). Only launchers that get bound to a requesting pod will actually start a vLLM instance.
+> `launcherCount` is **per matching node**. Setting `launcherCount: 1` creates one launcher pod on each node that has `nvidia.com/gpu.present: "true"` (on GKE, `cloud.google.com/gke-gpu: "true"`, since GKE does not run GPU Feature Discovery) and `llm-d.ai/fma-node: "true"`, which is only the FMA node. Only launchers that get bound to a requesting pod will actually start a vLLM instance.
 
 You should see:
 
 - 2 requesting pods (`fma-requester-*`) in `Ready` state
-- Launcher pods in `Running` state (one per GPU node in your cluster)
+- Launcher pods in `Running` state, all on the FMA node
 - FMA controller pods
-- Router/EPP pods
-
-### 6. (Optional) Enable monitoring
-
-- Install the [Monitoring stack](../../docs/operations/observability/setup.md).
-- To enable Prometheus monitoring on the llm-d router, add `-f ${REPO_ROOT}/guides/recipes/router/features/monitoring.values.yaml` during the [router installation step](#4-deploy-the-llm-d-router).
 
 ## Verification
 
-### 1. Get the IP of the Router
+### 1. Get the IP of a Requester Pod
+
+Each requester pod runs the FMA TCP proxy on port 8000, forwarding to the vLLM instance bound to that requester. This takes the first requester pod; use `{.items[1].status.podIP}` for the second:
 
 <!-- guide:verify.endpoint.standalone start -->
 ```bash
-export IP=$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')
+export IP=$(kubectl get pods -l app=fma-requester -n ${NAMESPACE} \
+  -o jsonpath='{.items[0].status.podIP}')
+echo "Requester pod IP: ${IP}"
 ```
 <!-- guide:verify.endpoint.standalone end -->
 
 ### 2. Send a Test Request
 
-Open a temporary interactive shell inside the cluster and send a completion request (model-aware; set `MODEL` to the name you want to query):
+Send a completion request to the requester pod's proxy from a temporary pod in the cluster:
 
 <!-- guide:verify.tests.request start -->
 ```bash
@@ -246,44 +244,37 @@ kubectl run curl-test --rm -i --restart=Never \
   --namespace="${NAMESPACE}" \
   --env="IP=${IP}" \
   --env="MODEL=${MODEL}" \
-  -- /bin/sh -c 'curl -sS -X POST "http://${IP}/v1/completions" -H "Content-Type: application/json" -d "{\"model\": \"${MODEL}\", \"prompt\": \"How are you today?\"}"'
+  -- /bin/sh -c 'curl -sS -X POST "http://${IP}:8000/v1/completions" -H "Content-Type: application/json" -d "{\"model\": \"${MODEL}\", \"prompt\": \"How are you today?\"}"'
 ```
 <!-- guide:verify.tests.request end -->
 
-### 3. Demonstrate Sleep/Wake
+### 3. Inspect the FMA Logs
 
-This section demonstrates FMA's core value: fast model actuation via sleep/wake. Scaling the requesting pods to `0` triggers the FMA controller to unbind them from their launchers and tell vLLM to sleep (model tensors move to host memory while the CUDA context retains a small amount of GPU memory). Scaling back up re-binds them and wakes the sleeping instances — resuming in seconds rather than cold-starting:
+The dual-pods controller logs how it binds each requester to a launcher, creates vLLM instances, and puts them to sleep or wakes them:
 
-<!-- guide:verify.tests.sleep_wake start -->
+<!-- guide:verify.tests.logs start -->
 ```bash
-set -eu
-IP=$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')
-for i in 1 2; do
-  echo "== sleep/wake cycle ${i} =="
-  kubectl scale deployment fma-requester -n ${NAMESPACE} --replicas=0
-  kubectl wait --for=delete pod -l app=fma-requester -n ${NAMESPACE} --timeout=120s
-  # Confirm the launcher actually went to sleep before we wake it.
-  kubectl wait pod -l app.kubernetes.io/component=launcher -n ${NAMESPACE} \
-    --for='jsonpath={.metadata.labels.dual-pods\.llm-d\.ai/sleeping}=true' \
-    --timeout=120s
-  kubectl scale deployment fma-requester -n ${NAMESPACE} --replicas=2
-  kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=300s
-  kubectl get pods -l app.kubernetes.io/component=launcher -n ${NAMESPACE} \
-    -o 'jsonpath={range .items[*]}{.metadata.name}{" sleeping="}{.metadata.labels.dual-pods\.llm-d\.ai/sleeping}{"\n"}{end}' || true
-  kubectl run curl-wake-${i} --rm -i --restart=Never --attach \
-    --image=${CURL_TEST_IMAGE} \
-    --namespace="${NAMESPACE}" \
-    --env="IP=${IP}" \
-    --env="MODEL=${MODEL}" \
-    -- /bin/sh -c 'set -e; resp=$(curl -sS -X POST "http://${IP}/v1/completions" -H "Content-Type: application/json" -d "{\"model\": \"${MODEL}\", \"prompt\": \"How are you today?\", \"max_tokens\": 5}"); echo "${resp}"; echo "${resp}" | jq -e ".choices[0].text | length > 0" >/dev/null'
+kubectl logs deployment/${FMA_CHART_INSTANCE_NAME}-dual-pods-controller \
+  -n ${NAMESPACE} --tail=200
+
+for pod in $(kubectl get pods -l app.kubernetes.io/component=launcher \
+    -n ${NAMESPACE} -o jsonpath='{.items[*].metadata.name}'); do
+  echo "== ${pod} (node $(kubectl get pod ${pod} -n ${NAMESPACE} -o jsonpath='{.spec.nodeName}')) =="
+  kubectl logs ${pod} -n ${NAMESPACE} -c inference-server --tail=200
+  kubectl logs ${pod} -n ${NAMESPACE} -c state-change-reflector --tail=50
 done
+
+LAUNCHER_IPS=$(kubectl get pods -l app.kubernetes.io/component=launcher \
+  -n ${NAMESPACE} -o jsonpath='{.items[*].status.podIP}')
+kubectl run fma-vllm-logs --rm -i --restart=Never \
+  --image=${CURL_TEST_IMAGE} \
+  --namespace="${NAMESPACE}" \
+  --env="LAUNCHER_IPS=${LAUNCHER_IPS}" \
+  -- /bin/sh -c 'for ip in ${LAUNCHER_IPS}; do for id in $(curl -sS "http://${ip}:8001/v2/vllm/instances?detail=false" | jq -r ".instance_ids[]"); do echo "== launcher ${ip} instance ${id} =="; curl -sS -H "Range: bytes=-20000" "http://${ip}:8001/v2/vllm/instances/${id}/log"; echo; done; done'
 ```
-<!-- guide:verify.tests.sleep_wake end -->
+<!-- guide:verify.tests.logs end -->
 
-Re-run the inference request from step 2 to confirm the model is serving again.
-
-> [!NOTE]
-> Wake latency depends on the Kubernetes scheduler assigning the new requesting pod to the same node and GPU where the sleeping vLLM instance resides. If a different GPU is assigned, a new vLLM instance starts from scratch (cold start). Sleep/wake is most valuable in multi-GPU-per-node configurations where multiple models share the same GPU pool and can be swapped in and out without cold-starting.
+The second command prints, for each launcher pod, the launcher process (`inference-server` container) and the `state-change-reflector` sidecar, which mirrors serving state onto the pod. A launcher runs each vLLM instance as a child process, so vLLM's own output is not in the container log. The third command fetches it from the launcher API on port 8001 (`GET /v2/vllm/instances` lists instance IDs and `GET /v2/vllm/instances/{id}/log` returns the last 20 kB of that instance's log). Add `-f` to a `kubectl logs` command to follow it.
 
 ## Benchmarking
 
@@ -310,7 +301,7 @@ llmdbenchmark --version
 
 <!-- guide:benchmark.endpoint.standalone start -->
 ```bash
-export ENDPOINT_URL="http://$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')"
+export ENDPOINT_URL="http://$(kubectl get pods -l app=fma-requester -n ${NAMESPACE} -o jsonpath='{.items[0].status.podIP}'):8000"
 ```
 <!-- guide:benchmark.endpoint.standalone end -->
 
@@ -349,7 +340,7 @@ kubectl wait --for=delete pod -l app.kubernetes.io/component=launcher -n ${NAMES
 
 helm uninstall ${FMA_CHART_INSTANCE_NAME} -n ${NAMESPACE}
 
-helm uninstall ${GUIDE_NAME} -n ${NAMESPACE}
+kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
 
 kubectl delete -n ${NAMESPACE} -f ${REPO_ROOT}/guides/${GUIDE_NAME}/rbac/role.yaml --ignore-not-found=true
 

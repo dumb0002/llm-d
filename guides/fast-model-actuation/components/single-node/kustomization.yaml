@@ -1,0 +1,42 @@
+# Single-node placement component for the Fast Model Actuation guide.
+#
+# Confines every FMA workload pod to the one node labelled
+# `llm-d.ai/fma-node=true` (the guide's `node` deploy step sets that label).
+#
+# Two patches are sufficient because the FMA controllers place every launcher
+# pod with a `kubernetes.io/hostname` nodeSelector:
+#   - the dual-pods controller creates a launcher on the node of the requester
+#     it serves, so pinning the requester Deployment pins those launchers;
+#   - the launcher populator pre-creates launchers on each node matched by the
+#     LauncherPopulationPolicy, so adding the label to its selector pins those.
+#
+# The node needs at least as many allocatable `nvidia.com/gpu` as the requester
+# Deployment has replicas, since each requester requests one GPU.
+#
+# List this component after any platform component that replaces the
+# LauncherPopulationPolicy matchLabels (e.g. ../gke), so the label added here
+# survives.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: fma-requester
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          llm-d.ai/fma-node: "true"
+
+  - target:
+      group: fma.llm-d.ai
+      version: v1alpha1
+      kind: LauncherPopulationPolicy
+      name: fma-lpp
+    patch: |-
+      - op: add
+        path: /spec/enhancedNodeSelector/labelSelector/matchLabels/llm-d.ai~1fma-node
+        value: "true"

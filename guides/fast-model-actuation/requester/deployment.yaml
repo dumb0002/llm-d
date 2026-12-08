@@ -23,7 +23,7 @@ spec:
       containers:
         - name: requester
           # Keep this tag in sync with FMA_VERSION in guide.yaml / the guide env.
-          image: ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/requester:v0.8.0
+          image: ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/requester:v0.9.0
           # Serve the TCP proxy on 8000, the conventional vLLM port, so the
           # EPP targets requesters like any other model-server pod.
           args:
