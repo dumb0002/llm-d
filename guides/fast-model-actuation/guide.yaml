@@ -77,21 +77,9 @@ deploy:
           -n ${NAMESPACE} \
           --dry-run=client -o yaml | kubectl apply -f -
 
-  fma_controllers:
-    - run: |
-        helm upgrade --install ${FMA_CHART_INSTANCE_NAME} \
-          oci://ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/charts/fma-controllers \
-          --version ${FMA_VERSION} \
-          --set global.nodeViewClusterRole=fma-node-viewer \
-          -n ${NAMESPACE}
-    - run: |
-        kubectl wait --for=condition=available --timeout=180s \
-          deployment "${FMA_CHART_INSTANCE_NAME}-dual-pods-controller" -n ${NAMESPACE}
-        kubectl wait --for=condition=available --timeout=120s \
-          deployment "${FMA_CHART_INSTANCE_NAME}-launcher-populator" -n ${NAMESPACE}
-
-  # Labels the single node that the platform overlay's single-node component
-  # confines the requester and launcher pods to, removing the label from any
+  # Labels the single node that hosts every FMA pod: the controllers (pinned
+  # in `fma_controllers`) and, through the platform overlay's single-node
+  # component, the requester and launcher pods. The label is removed from any
   # other node first so exactly one node carries it.
   node:
     - run: |
@@ -103,6 +91,28 @@ deploy:
         echo "FMA node: ${FMA_NODE:?no node with an allocatable nvidia.com/gpu; set FMA_NODE}"
         kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
         kubectl label node "${FMA_NODE}" llm-d.ai/fma-node=true --overwrite
+
+  fma_controllers:
+    - run: |
+        helm upgrade --install ${FMA_CHART_INSTANCE_NAME} \
+          oci://ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/charts/fma-controllers \
+          --version ${FMA_VERSION} \
+          --set global.nodeViewClusterRole=fma-node-viewer \
+          -n ${NAMESPACE}
+    # The chart exposes no scheduling values, so pin both controllers to the FMA
+    # node with a patch. The nodeSelector overrides the chart's preference for
+    # non-GPU nodes; the toleration admits them past GKE's GPU-node taint and
+    # has no effect where that taint is absent.
+    - run: |
+        for ctrl in dual-pods-controller launcher-populator; do
+          kubectl patch deployment "${FMA_CHART_INSTANCE_NAME}-${ctrl}" -n ${NAMESPACE} --type merge -p \
+            '{"spec":{"template":{"spec":{"nodeSelector":{"llm-d.ai/fma-node":"true"},"tolerations":[{"key":"nvidia.com/gpu","operator":"Exists","effect":"NoSchedule"}]}}}}'
+        done
+    - run: |
+        kubectl rollout status deployment "${FMA_CHART_INSTANCE_NAME}-dual-pods-controller" \
+          -n ${NAMESPACE} --timeout=180s
+        kubectl rollout status deployment "${FMA_CHART_INSTANCE_NAME}-launcher-populator" \
+          -n ${NAMESPACE} --timeout=120s
 
   # Deploys the FMA custom resources (ISC/LauncherConfig/LauncherPopulationPolicy)
   # AND the server-requesting pods together, through the platform overlay for

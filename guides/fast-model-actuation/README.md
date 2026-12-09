@@ -150,28 +150,11 @@ kubectl create rolebinding fma-launcher-pod-state-writer \
 <!-- guide:deploy.rbac end -->
 
 > [!NOTE]
-> Only the `fma-node-viewer` **ClusterRole** is created here. The matching **ClusterRoleBinding** is created by the FMA Helm chart in the next step, via `--set global.nodeViewClusterRole=fma-node-viewer`.
+> Only the `fma-node-viewer` **ClusterRole** is created here. The matching **ClusterRoleBinding** is created by the FMA Helm chart in step 4, via `--set global.nodeViewClusterRole=fma-node-viewer`.
 
-### 3. Deploy FMA Controllers via Helm
+### 3. Select the FMA Node
 
-<!-- guide:deploy.fma_controllers start -->
-```bash
-helm upgrade --install ${FMA_CHART_INSTANCE_NAME} \
-  oci://ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/charts/fma-controllers \
-  --version ${FMA_VERSION} \
-  --set global.nodeViewClusterRole=fma-node-viewer \
-  -n ${NAMESPACE}
-
-kubectl wait --for=condition=available --timeout=180s \
-  deployment "${FMA_CHART_INSTANCE_NAME}-dual-pods-controller" -n ${NAMESPACE}
-kubectl wait --for=condition=available --timeout=120s \
-  deployment "${FMA_CHART_INSTANCE_NAME}-launcher-populator" -n ${NAMESPACE}
-```
-<!-- guide:deploy.fma_controllers end -->
-
-### 4. Select the FMA Node
-
-Every requesting pod and launcher pod runs on one node. The platform overlay includes the [single-node component](./components/single-node/kustomization.yaml), which adds `llm-d.ai/fma-node: "true"` to the requester `Deployment`'s `nodeSelector` and to the `LauncherPopulationPolicy` node selector. The FMA controllers place each launcher on the node of the requester it serves, or on a node the `LauncherPopulationPolicy` matches, so no launcher lands elsewhere.
+Every FMA pod runs on one node: the two controllers (pinned in the next step), the requesting pod, and the launcher pods. The platform overlay includes the [single-node component](./components/single-node/kustomization.yaml), which adds `llm-d.ai/fma-node: "true"` to the requester `Deployment`'s `nodeSelector` and to the `LauncherPopulationPolicy` node selector. The FMA controllers place each launcher on the node of the requester it serves, or on a node the `LauncherPopulationPolicy` matches, so no launcher lands elsewhere.
 
 This step labels the node named by `FMA_NODE`. Set it to a node with an allocatable `nvidia.com/gpu` for the requester pod; when `FMA_NODE` is unset or empty, the step selects the first such node. The label is removed from every other node first:
 
@@ -187,6 +170,31 @@ kubectl label nodes -l llm-d.ai/fma-node llm-d.ai/fma-node-
 kubectl label node "${FMA_NODE}" llm-d.ai/fma-node=true --overwrite
 ```
 <!-- guide:deploy.node end -->
+
+### 4. Deploy FMA Controllers via Helm
+
+The chart has no scheduling values, so the step patches the dual-pods controller and launcher populator Deployments onto the FMA node. The `nodeSelector` takes precedence over the chart's preference for non-GPU nodes, and the toleration lets them pass the `nvidia.com/gpu` taint on GKE GPU nodes.
+
+
+<!-- guide:deploy.fma_controllers start -->
+```bash
+helm upgrade --install ${FMA_CHART_INSTANCE_NAME} \
+  oci://ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/charts/fma-controllers \
+  --version ${FMA_VERSION} \
+  --set global.nodeViewClusterRole=fma-node-viewer \
+  -n ${NAMESPACE}
+
+for ctrl in dual-pods-controller launcher-populator; do
+  kubectl patch deployment "${FMA_CHART_INSTANCE_NAME}-${ctrl}" -n ${NAMESPACE} --type merge -p \
+    '{"spec":{"template":{"spec":{"nodeSelector":{"llm-d.ai/fma-node":"true"},"tolerations":[{"key":"nvidia.com/gpu","operator":"Exists","effect":"NoSchedule"}]}}}}'
+done
+
+kubectl rollout status deployment "${FMA_CHART_INSTANCE_NAME}-dual-pods-controller" \
+  -n ${NAMESPACE} --timeout=180s
+kubectl rollout status deployment "${FMA_CHART_INSTANCE_NAME}-launcher-populator" \
+  -n ${NAMESPACE} --timeout=120s
+```
+<!-- guide:deploy.fma_controllers end -->
 
 ### 5. Deploy the Model Server (Dual Pods)
 
@@ -223,7 +231,7 @@ You should see:
 
 - 1 requesting pod (`fma-requester-*`) in `Ready` state
 - Launcher pods in `Running` state, all on the FMA node
-- FMA controller pods
+- FMA controller pods, on the FMA node
 
 ## Verification
 
