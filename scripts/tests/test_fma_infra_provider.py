@@ -73,9 +73,7 @@ def test_ci_applies_and_deletes_the_selected_platform_overlay(tmp_path, provider
     argv = calls.read_text().splitlines()
     namespace = DATA["env"]["static"]["NAMESPACE"]
     overlay = GUIDE_DIR / "platform" / provider
-    # Deploy renders the overlay, substitutes HF_HOME, and applies the result.
-    assert f"kubectl kustomize {overlay}" in argv
-    assert f"kubectl apply -n {namespace} -f -" in argv
+    assert f"kubectl apply -n {namespace} -k {overlay}" in argv
     # Cleanup deletes the platform overlay and drains finalizer-bound pods while
     # the FMA controllers are still running to strip their finalizers.
     delete = argv.index(

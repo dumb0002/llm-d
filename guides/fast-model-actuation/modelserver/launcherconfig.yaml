@@ -29,6 +29,13 @@ spec:
           env:
             - name: HOME
               value: "/tmp"
+            # Hugging Face cache for the launcher and every vLLM instance in it.
+            # Set on the container, not in the InferenceServerConfig env_vars:
+            # the launcher imports vLLM (and huggingface_hub) before applying
+            # per-instance env_vars, so an HF_HOME there reaches only vLLM's
+            # engine process and splits the cache between two directories.
+            - name: HF_HOME
+              value: "/tmp/hf_cache"
           ports:
             - containerPort: 8001
           resources:
