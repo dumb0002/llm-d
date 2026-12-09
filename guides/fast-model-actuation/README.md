@@ -58,8 +58,8 @@ This guide assumes you have a Kubernetes cluster with GPU nodes. It deploys no l
 <!-- guide:prerequisites.clone start -->
 <!-- llm-d-cicd:skip start -->
 ```bash
-export BRANCH=main
-git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANCH}
+export BRANCH=core-weave-test
+git clone https://github.com/dumb0002/llm-d.git && cd llm-d && git checkout ${BRANCH}
 ```
 <!-- llm-d-cicd:skip end -->
 <!-- guide:prerequisites.clone end -->
