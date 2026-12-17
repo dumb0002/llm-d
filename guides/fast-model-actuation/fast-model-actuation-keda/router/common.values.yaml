@@ -1,16 +1,13 @@
-## fast-model-actuation-keda guide overrides for the llm-d router.
-## Layer on top of: recipes/router/base.values.yaml
+## fast-model-actuation-keda guide overrides for the llm-d router, shared by
+## both model pools. Layer on top of: recipes/router/base.values.yaml, then the
+## per-model values file (router/<model>.values.yaml), which adds the model's
+## llm-d.ai/model label to the pool selector.
 ##
-## Same as the fast-model-actuation router values, but the EPP has the
-## `flowControl` feature gate enabled so it emits the flow-control metrics.
+## The EPP has the `flowControl` feature gate enabled so it emits the
+## flow-control metrics KEDA scales on, and holds requests while its pool has
+## no ready endpoint.
 
 router:
-  extraServicePorts:
-    - name: http
-      port: 80
-      protocol: TCP
-      targetPort: 8081
-
   epp:
     pluginsConfigFile: "fast-model-actuation-keda-plugins.yaml"
     pluginsCustomConfig:
@@ -41,10 +38,8 @@ router:
 
   modelServers:
     # The EPP selects requesters, serving via the FMA TCP proxy on 8000
-    # (FMA #831; the requester runs with --proxy-port=8000). Keep
-    # llm-d.ai/model in sync with the requester Pod template.
+    # (FMA #831; the requester runs with --proxy-port=8000).
     targetPorts:
       - number: 8000
     matchLabels:
       llm-d.ai/guide: "fast-model-actuation-keda"
-      llm-d.ai/model: "qwen3-0.6b"

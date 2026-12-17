@@ -1,16 +1,19 @@
-# OpenShift overlay for the FMA + KEDA scale-from-zero autoscaling guide.
+# KEDA scale-from-zero autoscaling for both models on OpenShift, applied with
+# `kubectl apply -n ${NAMESPACE} -k`: one ScaledObject per model, plus the
+# metrics-reader auth they share for querying Thanos Querier.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
-  - ../base
+  - models/qwen3-8b
+  - models/qwen3-14b
 
 # Shared OCP metrics-reader auth (SA + token Secret; its ClusterRoleBinding is
 # removed below and created imperatively in the guide's RBAC step), plus the
 # bearer+CA TriggerAuthentication.
 components:
-  - ../../../../recipes/autoscaling/metrics-reader
-  - ../../../../workload-autoscaling/keda-epp/optimized-baseline/components/ocp-trigger-auth
+  - ../../../recipes/autoscaling/metrics-reader
+  - ../../../workload-autoscaling/keda-epp/optimized-baseline/components/ocp-trigger-auth
 
 patches:
   # Drop the Component's ClusterRoleBinding: it pins a subject namespace and
@@ -30,18 +33,3 @@ patches:
     target:
       kind: TriggerAuthentication
       name: keda-prometheus-auth
-  # Point the queue-depth trigger at Thanos Querier with bearer authentication.
-  - patch: |-
-      - op: replace
-        path: /spec/triggers/0/metadata/serverAddress
-        value: "https://thanos-querier.openshift-monitoring.svc.cluster.local:9091"
-      - op: add
-        path: /spec/triggers/0/metadata/authModes
-        value: "bearer"
-      - op: add
-        path: /spec/triggers/0/authenticationRef
-        value:
-          name: keda-prometheus-auth
-    target:
-      kind: ScaledObject
-      name: fast-model-actuation-keda-queue

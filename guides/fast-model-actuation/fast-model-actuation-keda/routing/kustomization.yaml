@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Request routing for both models, applied with `kubectl apply -n ${NAMESPACE} -k`:
+# the IPP base-model registrations and the HTTPRoutes that match the header
+# IPP sets from them.
+resources:
+  - model-mappings.yaml
+  - httproutes.yaml

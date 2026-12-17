@@ -1,3 +1,7 @@
+# ScaledObject template shared by both models: the upstream keda-epp queue
+# ScaledObject, adapted for FMA requesters and OpenShift's Thanos Querier.
+# ../models/<model> sets the name, the requester Deployment it scales and the
+# InferencePool its query reads.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -16,6 +20,7 @@ patches:
       version: v1alpha1
       kind: ScaledObject
     patch: |-
+      # `kubectl apply -n` sets the namespace.
       - op: remove
         path: /metadata/namespace
       - op: replace
@@ -42,9 +47,23 @@ patches:
         value: 30
       - op: remove
         path: /spec/advanced/horizontalPodAutoscalerConfig/name
+      # Replaces the upstream query's envsubst placeholders; each
+      # ../models/<model> overlay sets its own pool here.
       - op: replace
         path: /spec/triggers/0/metadata/query
         value: |
           sum(llm_d_epp_flow_control_queue_size{inference_pool="fast-model-actuation-keda"})
+      # Thanos Querier with bearer authentication (keda-prometheus-auth, added
+      # once for both ScaledObjects by ../kustomization.yaml).
+      - op: replace
+        path: /spec/triggers/0/metadata/serverAddress
+        value: "https://thanos-querier.openshift-monitoring.svc.cluster.local:9091"
+      - op: add
+        path: /spec/triggers/0/metadata/authModes
+        value: "bearer"
+      - op: add
+        path: /spec/triggers/0/authenticationRef
+        value:
+          name: keda-prometheus-auth
       - op: remove
         path: /spec/triggers/1

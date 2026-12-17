@@ -1,35 +1,55 @@
 # Fast Model Actuation + KEDA Autoscaling
 
-[![E2E (OCP GPU)](https://github.com/llm-d/llm-d/actions/workflows/consolidate-status-fast-model-actuation-keda-ibm-acc-gpu-vllm-x.yaml/badge.svg)](https://github.com/llm-d/llm-d/actions/workflows/consolidate-status-fast-model-actuation-keda-ibm-acc-gpu-vllm-x.yaml)
-[![E2E (GKE GPU)](https://github.com/llm-d/llm-d/actions/workflows/consolidate-status-fast-model-actuation-keda-gke-acc-gpu-vllm-x.yaml/badge.svg)](https://github.com/llm-d/llm-d/actions/workflows/consolidate-status-fast-model-actuation-keda-gke-acc-gpu-vllm-x.yaml)
-
 ## Overview
 
-This guide combines [Fast Model Actuation (FMA)](../README.md) with **scale-from-zero autoscaling via KEDA**. A KEDA `ScaledObject` scales the FMA `server-requesting` Deployment on Endpoint Picker (EPP) flow-control metrics — all the way down to **zero** when the pool is idle, and back up on the first queued request. Each requesting pod reserves a GPU and drives the FMA controllers to bring a vLLM instance online via a **hot or warm start**; scaling to zero releases the GPU and puts the vLLM to sleep.
+This guide combines [Fast Model Actuation (FMA)](../README.md) with **scale-from-zero autoscaling via KEDA** for two models, `Qwen/Qwen3-8B` and `Qwen/Qwen3-14B`, behind one Gateway endpoint. A client names the model in the request body and needs no other configuration: the **Inference Payload Processor (IPP)** reads the body's `model` field and sets a routing header, and the Gateway's `HTTPRoute`s match that header to send the request to the model's `InferencePool`.
+
+Each model has its own `InferencePool` and Endpoint Picker (EPP), since a pool serves one base model, and its own KEDA `ScaledObject`. Each `ScaledObject` scales that model's FMA `server-requesting` Deployment on its EPP's flow-control metrics, all the way down to **zero** when the model is idle and back up on the first queued request. Each requesting pod reserves a GPU and drives the FMA controllers to bring a vLLM instance online via a **hot or warm start**; scaling to zero releases the GPU and puts the vLLM to sleep.
 (See the [FMA guide](../README.md#actuation-paths) for what hot and warm start mean.)
+
+Both models share one FMA `LauncherConfig`, so one launcher pod can hold a vLLM instance of each model, one awake and one asleep, and wake whichever model the next request asks for.
+
+```text
+client  {"model": "Qwen/Qwen3-14B", ...}
+   |
+   v
+Gateway llm-d-inference-gateway (Istio)
+   |-- IPP: body "model" -> header X-Gateway-Base-Model-Name: Qwen/Qwen3-14B
+   |-- HTTPRoute qwen3-14b matches the header
+   v
+InferencePool fma-keda-qwen3-14b -- EPP (flow control) -- KEDA scales fma-requester-qwen3-14b
+   v
+requester pod -> launcher pod (vLLM: Qwen3-14B awake, Qwen3-8B asleep)
+```
 
 ## Configuration
 
 | Parameter                | Value                                                        |
 | ------------------------ | ------------------------------------------------------------ |
-| Model                    | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)    |
-| Requester replicas       | 1 at deploy, 0 once idle (KEDA floor) … 2 (KEDA ceiling)       |
+| Models                   | [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), [Qwen/Qwen3-14B](https://huggingface.co/Qwen/Qwen3-14B) |
+| Platform                 | OpenShift, with Istio as the Gateway implementation          |
+| Request routing          | IPP (`base-model-to-header`) + one `HTTPRoute` per model      |
+| Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
+| Requester replicas       | Per model: 1 at deploy, 0 once idle (KEDA floor) … 2 (KEDA ceiling) |
 | Scale-to-zero delay      | `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
-| Launcher count           | 1 (per matching GPU node)                                    |
+| Launcher count           | 1 (per matching GPU node), up to 2 vLLM instances each       |
 | GPUs per requester pod   | 1                                                            |
-| Scale metric             | `llm_d_epp_flow_control_queue_size` (threshold `1`, activation `0`) |
-| Autoscaler               | KEDA `ScaledObject` → HPA on `fma-requester` (scale-from-zero) |
-| Router                   | llm-d-router-standalone (EPP `flowControl` enabled)          |
+| Scale metric             | `llm_d_epp_flow_control_queue_size` per pool (threshold `1`, activation `0`) |
+| Autoscaler               | One KEDA `ScaledObject` → HPA per requester Deployment (scale-from-zero) |
 
 ## Prerequisites
 
-This guide assumes you have a Kubernetes cluster with GPU nodes, the [llm-d router](../../../guides/recipes/router/README.md) infrastructure, and a **Prometheus/monitoring stack that scrapes the EPP**. If you are starting from an existing llm-d deployment, the Gateway API Inference Extension CRDs may already be installed and you can skip that step.
+This guide assumes an OpenShift cluster with NVIDIA GPU nodes and the following cluster-wide components. If you are starting from an existing llm-d deployment, the Gateway API Inference Extension CRDs may already be installed and you can skip that step.
 
 - Have the [proper client tools installed on your local system](../../../helpers/client-setup/README.md) to use this guide.
 
-- **Monitoring stack with Prometheus over HTTPS** — See [autoscaling prerequisites](../../workload-autoscaling/README.md#prerequisites) and [Prometheus Setup Guide](../../../docs/operations/observability/setup.md). This includes [KEDA installation](../../workload-autoscaling/README.md#kubernetes-metrics-adapter).
+- **Istio with the Gateway API Inference Extension enabled** — The Gateway is Istio's, and Istio calls each `InferencePool`'s EPP only when `istiod` runs with `ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true`. See [Istio](../../../docs/infrastructure/gateway/istio.md). IPP's chart supports the `istio` and `gke` providers, so this guide uses Istio.
 
-- **EPP flow control enabled** — The `llm_d_epp_flow_control_queue_size` metric KEDA scales on requires the EPP flow control feature gate; it is also what makes an incoming request enqueue (rather than fail fast) when there is no ready backend yet, which is what lets this guide scale from zero. This guide's router values enable the `flowControl` gate for you (applied in [step 4](#4-deploy-the-llm-d-router-epp-flow-control-enabled)), so no extra action is needed. See [EPP Flow Control](../../../docs/architecture/router/flow-control.md) for details on flow control behavior.
+- **OpenShift user-workload monitoring** — Thanos Querier must scrape the EPPs through the `ServiceMonitor`s the router releases create. See [autoscaling prerequisites](../../workload-autoscaling/README.md#prerequisites) and [Prometheus Setup Guide](../../../docs/operations/observability/setup.md). This includes [KEDA installation](../../workload-autoscaling/README.md#kubernetes-metrics-adapter) (on OpenShift, the Custom Metrics Autoscaler Operator).
+
+- **EPP flow control enabled** — The `llm_d_epp_flow_control_queue_size` metric KEDA scales on requires the EPP flow control feature gate; it is also what makes an incoming request enqueue (rather than fail fast) when its pool has no ready backend yet, which is what lets this guide scale from zero. This guide's router values enable the `flowControl` gate for you (applied in [step 6](#6-deploy-one-llm-d-router-per-model)), so no extra action is needed. See [EPP Flow Control](../../../docs/architecture/router/flow-control.md) for details on flow control behavior.
+
+- **GPU and memory capacity** — Two GPUs for the two requester pods at deploy time, and node memory for a launcher that holds both models' weights while they sleep (its limit is 96 GiB; see [`modelserver/shared`](./modelserver/shared/kustomization.yaml)).
 
 - Checkout llm-d repo:
 
@@ -49,20 +69,16 @@ git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANC
 export REPO_ROOT=$(realpath $(git rev-parse --show-toplevel))
 export GUIDE_NAME=fast-model-actuation-keda
 export NAMESPACE=llm-d-fast-model-actuation-keda
-export MONITORING_NAMESPACE=llm-d-monitoring
 export FMA_VERSION=0.8.0
 export FMA_CHART_INSTANCE_NAME=fma
-export MODEL=Qwen/Qwen3-0.6B
-export INFRA_PROVIDER=ocp # options: ocp, gke
+export IPP_VERSION=v1.0.0
+export MODEL_8B=Qwen/Qwen3-8B
+export MODEL_14B=Qwen/Qwen3-14B
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
-export BENCHMARK_REF=main
-export HARNESS=inference-perf
-export WORKLOAD=shared_prefix_synthetic_heavy.yaml
-export GATEWAY_CLASS=epponly # options: epponly, gke, agentgateway, istio
 ```
 <!-- guide:env.static end -->
 
-- Source the common guide environment variables (`GAIE_VERSION`, `ROUTER_CHART_VERSION`, `ROUTER_STANDALONE_CHART`, …):
+- Source the common guide environment variables (`GAIE_VERSION`, `ROUTER_CHART_VERSION`, `ROUTER_GATEWAY_CHART`, …):
 
 <!-- guide:env.source start -->
 ```bash
@@ -101,11 +117,11 @@ kubectl create namespace ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -
 <!-- guide:prerequisites.namespace end -->
 
 > [!NOTE]
-> **Fast Model Actuation** — This guide reuses the base [Fast Model Actuation guide](../README.md)'s manifests (`LauncherConfig`, `LauncherPopulationPolicy`, `InferenceServerConfig` and server-requesting `Deployment`) as a kustomize base and stands up its own FMA controllers. You do not need to deploy it separately.
+> **Fast Model Actuation** — This guide reuses the base [Fast Model Actuation guide](../README.md)'s `LauncherConfig`, `LauncherPopulationPolicy` and server-requesting `Deployment` as a kustomize base, adds one `InferenceServerConfig` per model, and stands up its own FMA controllers. You do not need to deploy the base guide separately.
 
 ## Installation Instructions
 
-At minimum, the user running these commands needs rights to create and manage CRDs, ClusterRoles, ClusterRoleBindings, KEDA `ScaledObject`s, and Helm releases across namespaces.
+At minimum, the user running these commands needs rights to create and manage CRDs, ClusterRoles, ClusterRoleBindings, KEDA `ScaledObject`s, Gateway API and Istio resources, and Helm releases across namespaces.
 
 ### 1. Apply FMA CRDs
 
@@ -174,142 +190,139 @@ kubectl wait --for=condition=available --timeout=120s \
 ```
 <!-- guide:deploy.fma_controllers end -->
 
-### 4. Deploy the llm-d Router (EPP flow-control enabled)
+### 4. Deploy the Gateway
 
-The router values for this guide enable the EPP `flowControl` feature gate so the flow-control queue-depth metric is emitted for KEDA to scale on (and so requests enqueue when no backend is ready yet). The monitoring values are selected by `INFRA_PROVIDER`: `ocp` creates a `ServiceMonitor` for OpenShift user-workload monitoring, `gke` an authenticated Google Managed Prometheus `PodMonitoring`:
+Deploy the `llm-d-inference-gateway` Gateway from the [Istio gateway recipe](../../recipes/gateway/istio/kustomization.yaml). Its in-cluster Service is of type `ClusterIP`; the verification step reads the Gateway's address from its status.
 
-<!-- guide:deploy.standalone start -->
+<!-- guide:deploy.inference_gateway start -->
 ```bash
-helm install ${GUIDE_NAME} \
-  ${ROUTER_STANDALONE_CHART} \
-  -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
-  -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${GUIDE_NAME}.values.yaml \
-  -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/monitoring-${INFRA_PROVIDER}.values.yaml \
-  -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
+kubectl apply -k ${REPO_ROOT}/guides/recipes/gateway/istio -n ${NAMESPACE}
+
+kubectl wait --for=condition=Programmed gateway/llm-d-inference-gateway \
+  -n ${NAMESPACE} --timeout=300s
 ```
-<!-- guide:deploy.standalone end -->
+<!-- guide:deploy.inference_gateway end -->
 
-### 5. Deploy the Model Server (Dual Pods)
+### 5. Deploy the Inference Payload Processor
 
-Apply the FMA custom resources — `InferenceServerConfig`, `LauncherConfig`, and `LauncherPopulationPolicy` — **together with** the server-requesting `fma-requester` Deployment in a single apply, through the platform overlay selected by `INFRA_PROVIDER` (`platform/ocp` is a passthrough of `modelserver/`; `platform/gke` adds the privileged-launcher component described in the [base guide](../README.md#5-deploy-the-model-server-dual-pods)).
+IPP runs on the Gateway as an external processor, ahead of route matching. Its default configuration copies the body's `model` field into `X-Gateway-Model-Name` and, through the `base-model-to-header` plugin, sets `X-Gateway-Base-Model-Name` to the base model that name is registered under. The registrations are ConfigMaps labelled `inference.llm-d.ai/ipp-managed: "true"`, applied in [step 7](#7-route-each-model-to-its-pool). See the [IPP repository](https://github.com/llm-d/llm-d-inference-payload-processor) and [Multi-Model Routing](../../multi-model-routing/README.md).
 
-This creates 1 [server-requesting pod](../README.md#overview), which reserves a GPU, and the FMA controllers bind it to a [launcher pod](../README.md#overview) — the launcher is what actually runs the vLLM instance. KEDA takes over the replica count in [step 6](#6-enable-scale-from-zero-autoscaling-keda).
+<!-- guide:deploy.ipp start -->
+```bash
+export IPP_SRC=$(mktemp -d)
+git clone --depth 1 --branch ${IPP_VERSION} \
+  https://github.com/llm-d/llm-d-inference-payload-processor.git ${IPP_SRC}
+
+helm upgrade --install ipp ${IPP_SRC}/config/charts/payload-processor \
+  --set provider.name=istio \
+  --set inferenceGateway.name=llm-d-inference-gateway \
+  --set payloadProcessor.image.tag=${IPP_VERSION} \
+  -n ${NAMESPACE}
+
+kubectl rollout status deployment/payload-processor -n ${NAMESPACE} --timeout=180s
+```
+<!-- guide:deploy.ipp end -->
+
+### 6. Deploy One llm-d Router per Model
+
+Each release creates an EPP and an `InferencePool` named `fma-keda-<model>`. The shared values ([`router/common.values.yaml`](./router/common.values.yaml)) enable the EPP `flowControl` feature gate, so the flow-control queue-depth metric is emitted for KEDA to scale on and requests enqueue when no backend is ready yet, and point the pool at the requesters' TCP proxy on port 8000. The per-model values add the model's `llm-d.ai/model` label to the pool selector. The [monitoring values](../../recipes/router/features/monitoring.values.yaml) create a `ServiceMonitor` for each EPP, and `provider.name=istio` adds a `DestinationRule` for Istio's TLS connection to the EPP.
+
+<!-- guide:deploy.routers start -->
+```bash
+for model in qwen3-8b qwen3-14b; do
+  helm install fma-keda-${model} \
+    ${ROUTER_GATEWAY_CHART} \
+    -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
+    -f ${REPO_ROOT}/guides/recipes/router/features/monitoring.values.yaml \
+    -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/common.values.yaml \
+    -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${model}.values.yaml \
+    --set provider.name=istio \
+    -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
+done
+```
+<!-- guide:deploy.routers end -->
+
+### 7. Route Each Model to Its Pool
+
+Apply the IPP model registrations and one `HTTPRoute` per model from [`routing/`](./routing/kustomization.yaml):
+
+| Request body `model` | IPP header `X-Gateway-Base-Model-Name` | `HTTPRoute` | `InferencePool` |
+| -------------------- | -------------------------------------- | ----------- | --------------- |
+| `Qwen/Qwen3-8B`      | `Qwen/Qwen3-8B`                        | `qwen3-8b`  | `fma-keda-qwen3-8b` |
+| `Qwen/Qwen3-14B`     | `Qwen/Qwen3-14B`                       | `qwen3-14b` | `fma-keda-qwen3-14b` |
+
+A request whose `model` is not registered gets an empty header and matches no route. Each route's 600s request timeout covers a request that waits in the EPP's queue during a scale-from-zero.
+
+<!-- guide:deploy.routing start -->
+```bash
+kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
+```
+<!-- guide:deploy.routing end -->
+
+### 8. Deploy the Model Servers (Dual Pods)
+
+Apply the FMA custom resources and both requester Deployments in a single apply from [`modelserver/`](./modelserver/kustomization.yaml):
+
+- `shared/` — the base guide's `LauncherConfig` and `LauncherPopulationPolicy`. The `LauncherConfig` allows two vLLM instances per launcher, and its launcher memory limit holds both models' weights while they sleep.
+- `models/qwen3-8b/`, `models/qwen3-14b/` — the model's `InferenceServerConfig` (`fma-isc-<model>`, with `--gpu-memory-utilization 0.8` so a sleeping instance of the other model fits on the same GPU) and its requester Deployment (`fma-requester-<model>`, labelled `llm-d.ai/model: <model>`).
+
+This creates 1 [server-requesting pod](../README.md#overview) per model, each reserving a GPU, and the FMA controllers bind each to a [launcher pod](../README.md#overview) that runs the vLLM instance. KEDA takes over the replica counts in [step 9](#9-enable-scale-from-zero-autoscaling-keda).
 
 <!-- guide:deploy.modelserver start -->
 ```bash
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/platform/${INFRA_PROVIDER}
+kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver
 
-kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
+kubectl rollout status deployment/fma-requester-qwen3-8b -n ${NAMESPACE} --timeout=1800s
+kubectl rollout status deployment/fma-requester-qwen3-14b -n ${NAMESPACE} --timeout=1800s
 ```
 <!-- guide:deploy.modelserver end -->
 
-### 6. Enable Scale-from-Zero Autoscaling (KEDA)
+### 9. Enable Scale-from-Zero Autoscaling (KEDA)
 
-Apply the KEDA layer from the overlay selected by `INFRA_PROVIDER`, then wait for
-the `ScaledObject` to reconcile `Ready`. KEDA then creates the HPA and owns the
-requester's replica count from here on. The overlays follow the
-[`keda-epp`](../../workload-autoscaling/keda-epp) guide:
+Apply the KEDA layer from [`keda/`](./keda/kustomization.yaml): one `ScaledObject` per model, built from the [`keda-epp`](../../workload-autoscaling/keda-epp) queue `ScaledObject` and pointed at Thanos Querier, plus the `TriggerAuthentication` and metrics-reader ServiceAccount + token they share. The service-ca operator injects the Thanos CA into the token Secret, so **no `prometheus-token` copy is required**.
 
-- `ocp` — the `ScaledObject`, its `TriggerAuthentication`, and the metrics-reader
-  ServiceAccount + token, pointing the queue-depth trigger at Thanos Querier; the
-  service-ca operator injects the Thanos CA into the token Secret, so **no
-  `prometheus-token` copy is required**.
-- `gke` — the `ScaledObject` alone, pointing the trigger at the
-  [Google Managed Prometheus frontend](#gke-google-managed-prometheus) over plain
-  in-cluster HTTP (see the GKE note below).
+| `ScaledObject`                         | Scales                     | Query                                                                     |
+| -------------------------------------- | -------------------------- | ------------------------------------------------------------------------- |
+| `fast-model-actuation-keda-qwen3-8b`   | `fma-requester-qwen3-8b`   | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-qwen3-8b"})`  |
+| `fast-model-actuation-keda-qwen3-14b`  | `fma-requester-qwen3-14b`  | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-qwen3-14b"})` |
 
-No traffic has arrived yet, so the EPP flow-control queue reads 0 and KEDA scales
-`fma-requester` to zero, deleting its one server-requesting pod — releasing the GPU
-and putting the vLLM instance to sleep, while the launcher stays running. The second
-wait blocks until the replica count reaches **0**, about a minute with this guide's
-shortened delays (`cooldownPeriod` 30s, then the HPA's 30s stabilization window):
+No traffic has arrived yet, so both EPP flow-control queues read 0 and KEDA scales both requester Deployments to zero, deleting their server-requesting pods — releasing the GPUs and putting the vLLM instances to sleep, while the launchers stay running. The second wait blocks until both replica counts reach **0**, about a minute each with this guide's shortened delays (`cooldownPeriod` 30s, then the HPA's 30s stabilization window):
 
 <!-- guide:deploy.keda start -->
 ```bash
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda/${INFRA_PROVIDER}
+kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda
 
-kubectl wait --for=condition=Ready --timeout=120s \
-  scaledobject/${GUIDE_NAME}-queue -n ${NAMESPACE}
+for model in qwen3-8b qwen3-14b; do
+  kubectl wait --for=condition=Ready --timeout=120s \
+    scaledobject/${GUIDE_NAME}-${model} -n ${NAMESPACE}
+done
 
-kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
-  deployment/fma-requester -n ${NAMESPACE} --timeout=240s
+for model in qwen3-8b qwen3-14b; do
+  kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
+    deployment/fma-requester-${model} -n ${NAMESPACE} --timeout=240s
+done
 
-kubectl get deployment/fma-requester -n ${NAMESPACE}
+kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
 ```
 <!-- guide:deploy.keda end -->
 
 > [!NOTE]
-> **Generic Kubernetes (non-OpenShift, non-GKE).** The `ocp` overlay targets
-> OpenShift's Thanos Querier. On a cluster running the bundled kube-prometheus-stack,
-> use the `keda/k8s` overlay instead, and copy the bundled Prometheus CA into the
-> namespace first so KEDA can authenticate:
-
-<!-- llm-d-cicd:skip start -->
-```bash
-# Generic Kubernetes only (do NOT run on OpenShift):
-kubectl create secret generic keda-prometheus-auth \
-  --namespace ${NAMESPACE} \
-  --from-literal=ca.crt="$(kubectl get configmap prometheus-web-tls-ca \
-    -n ${MONITORING_NAMESPACE} -o jsonpath='{.data.ca\.crt}')" \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda/k8s
-```
-<!-- llm-d-cicd:skip end -->
-
-<a id="gke-google-managed-prometheus"></a>
-> [!NOTE]
-> **GKE (Google Managed Prometheus).** With `INFRA_PROVIDER=gke` the router values in
-> step 4 create a GMP `PodMonitoring` for the EPP, and the `keda/gke` overlay points
-> the trigger at `http://frontend.llm-d-monitoring.svc.cluster.local:9090` — the
-> [GMP standalone Prometheus frontend](https://cloud.google.com/stackdriver/docs/managed-prometheus/query#ui-prometheus),
-> a stateless proxy that authenticates to the Cloud Monitoring API on the
-> cluster's behalf, so KEDA needs no `TriggerAuthentication`. Like KEDA itself,
-> the frontend is **shared cluster infrastructure**: deploy it once per cluster
-> (cluster admin), into `llm-d-monitoring`, with Workload Identity granting its
-> ServiceAccount `roles/monitoring.viewer`:
-
-<!-- llm-d-cicd:skip start -->
-```bash
-# GKE only, once per cluster (cluster admin):
-export GCP_PROJECT=$(gcloud config get-value project)
-kubectl create namespace llm-d-monitoring --dry-run=client -o yaml | kubectl apply -f -
-curl -sSL https://raw.githubusercontent.com/GoogleCloudPlatform/prometheus-engine/v0.17.0/examples/frontend.yaml \
-  | sed "s/\$PROJECT_ID/${GCP_PROJECT}/" \
-  | kubectl apply -n llm-d-monitoring -f -
-# Grant the frontend's ServiceAccount read access to Cloud Monitoring (Workload Identity Federation for GKE):
-gcloud projects add-iam-policy-binding ${GCP_PROJECT} --role=roles/monitoring.viewer \
-  --member="principal://iam.googleapis.com/projects/$(gcloud projects describe ${GCP_PROJECT} --format='value(projectNumber)')/locations/global/workloadIdentityPools/${GCP_PROJECT}.svc.id.goog/subject/ns/llm-d-monitoring/sa/default"
-```
-<!-- llm-d-cicd:skip end -->
-
-> GMP ingests scrapes with a short delay (typically under a minute) on top of the
-> `PodMonitoring` interval, so expect scale-to-zero and scale-from-zero to react a
-> little later than on OpenShift. The `cluster-monitoring-view` ClusterRoleBinding
-> created in step 2 has no effect on GKE (that ClusterRole does not exist there);
-> it is harmless and removed by the cleanup.
->
-> The frontend answers for the whole GCP project, and the trigger query matches
-> on `inference_pool` alone. A second copy of this guide in the same project, in
-> another namespace or on another cluster, adds its queue to this trigger: it can
-> wake an idle `fma-requester` or keep it from scaling to zero. Run one copy per
-> project at a time, or add GMP's `namespace` and `cluster` labels to the query
-> in `keda/gke/kustomization.yaml`.
+> Thanos Querier answers for every namespace, and each query matches on `inference_pool` alone. A second copy of this guide in another namespace on the same cluster creates pools with the same names, so its queues add to these triggers. Run one copy per cluster at a time, or add a `namespace` label to the queries in `keda/models/<model>/kustomization.yaml`.
 
 ## Verification
 
-### 1. Get the IP of the Router
+### 1. Get the Address of the Gateway
 
-<!-- guide:verify.endpoint.standalone start -->
+<!-- guide:verify.endpoint.gateway start -->
 ```bash
-export IP=$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')
+export GATEWAY_HOST=$(kubectl get gateway llm-d-inference-gateway -n ${NAMESPACE} \
+  -o jsonpath='{.status.addresses[0].value}')
 ```
-<!-- guide:verify.endpoint.standalone end -->
+<!-- guide:verify.endpoint.gateway end -->
 
-### 2. Send a Test Request
+### 2. Send a Test Request per Model
 
-Send a completion request through the EPP. KEDA scaled the pool to 0 in step 6, so this request is the demand signal that scales it back up: EPP holds it in the flow-control queue while KEDA scales 0 → 1 and FMA brings vLLM up, then serves it. A single request blocks through the whole transition, so expect it to take a few minutes before returning.
-
-**Send a completion request:**
+Send one completion request per model to the Gateway. Each request carries only the model name in its body. KEDA scaled both pools to 0 in step 9, so each request is the demand signal that scales its own model back up: the EPP of the pool the route selects holds it in the flow-control queue while KEDA scales that requester 0 → 1 and FMA brings vLLM up, then serves it. Each request blocks through the whole transition, so expect each to take up to a few minutes. The check fails unless the response's `model` is the model the request named.
 
 <!-- guide:verify.tests.request start -->
 ```bash
@@ -317,19 +330,24 @@ kubectl run curl-test --rm -i --restart=Never \
   --image=${CURL_TEST_IMAGE} \
   --namespace="${NAMESPACE}" \
   --pod-running-timeout=180s \
-  --env="IP=${IP}" \
-  --env="MODEL=${MODEL}" \
+  --env="GATEWAY_HOST=${GATEWAY_HOST}" \
+  --env="MODELS=${MODEL_8B} ${MODEL_14B}" \
   -- /bin/sh -c '
     set -e
-    code=$(curl -sS -o /tmp/body -w "%{http_code}" --max-time 600 \
-      -X POST "http://${IP}/v1/completions" \
-      -H "Content-Type: application/json" \
-      -d "{\"model\": \"${MODEL}\", \"prompt\": \"The capital of France is,\", \"max_tokens\": 10}")
-    echo "HTTP ${code}"
-    jq . /tmp/body || cat /tmp/body
-    [ "${code}" = "200" ] || { echo "expected HTTP 200, got ${code}" >&2; exit 1; }
-    jq -e ".choices[0].text | length > 0" /tmp/body >/dev/null \
-      || { echo "no completion text in response" >&2; exit 1; }'
+    for model in ${MODELS}; do
+      echo "== ${model}"
+      code=$(curl -sS -o /tmp/body -w "%{http_code}" --max-time 600 \
+        -X POST "http://${GATEWAY_HOST}/v1/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"model\": \"${model}\", \"prompt\": \"The capital of France is,\", \"max_tokens\": 10}")
+      echo "HTTP ${code}"
+      jq . /tmp/body || cat /tmp/body
+      [ "${code}" = "200" ] || { echo "expected HTTP 200, got ${code}" >&2; exit 1; }
+      jq -e --arg m "${model}" ".model == \$m" /tmp/body >/dev/null \
+        || { echo "response is not from ${model}" >&2; exit 1; }
+      jq -e ".choices[0].text | length > 0" /tmp/body >/dev/null \
+        || { echo "no completion text in response" >&2; exit 1; }
+    done'
 ```
 <!-- guide:verify.tests.request end -->
 
@@ -337,71 +355,25 @@ kubectl run curl-test --rm -i --restart=Never \
 
 <!-- llm-d-cicd:skip start -->
 ```bash
-kubectl get deployment/fma-requester -n ${NAMESPACE} -w
+kubectl get deployment -l app=fma-requester -n ${NAMESPACE} -w
 ```
 <!-- llm-d-cicd:skip end -->
 
 > [!NOTE]
-> This scale-up should trigger a [hot start](../README.md#actuation-paths) — the fast path, waking the vLLM instance that step 6 put to sleep. For a `Qwen/Qwen3-32B` it takes 4.0 s mean pod startup against 85.3 s for a warm start ([benchmark results](./benchmark-results/qwen3-32b-h100/README.md#queue-based-autoscaling)). Which path you get depends on GPU assignment; see [wake latency](../README.md#3-demonstrate-sleepwake) in the FMA guide.
-
-## Benchmarking
-
-This guide uses [`llmdbenchmark`](https://github.com/llm-d/llm-d-benchmark) — the supported standard CLI for llm-d performance benchmarking. The commands below run the `inference-perf` harness with the `shared_prefix_synthetic_heavy.yaml` workload. On this small model (Qwen3-0.6B) each request drains in tens of milliseconds, so the flow-control queue does not stay backed up — the value you are exercising is the **scale-from-zero transition**: when the requester has scaled to 0, the benchmark's first arrivals enqueue, KEDA's activation trip on that cold-start queue transient scales the requester up (0→1), and the continuing arrivals keep it above zero for the rest of the run.
-
-> [!IMPORTANT]
-> The Benchmarking section below contains only the **guide-specific commands** needed to drive the stack you just deployed — for everything else (and especially when something goes wrong), start at [`docs/operations/validation/benchmark.md`](../../../docs/operations/validation/benchmark.md).
-
-### 1. Install the CLI
-
-<!-- guide:benchmark.setup start -->
-```bash
-curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/${BENCHMARK_REF}/install.sh | bash
-cd llm-d-benchmark
-source .venv/bin/activate
-llmdbenchmark --version
-```
-<!-- guide:benchmark.setup end -->
-
-> [!NOTE]
-> Subsequent `llmdbenchmark` commands assume you are inside the `llm-d-benchmark` repo directory with the `venv` activated. If you open a new shell, re-run the commands above.
-
-### 2. Resolve the endpoint of the stack you just deployed
-
-<!-- guide:benchmark.endpoint.standalone start -->
-```bash
-export ENDPOINT_URL="http://$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')"
-```
-<!-- guide:benchmark.endpoint.standalone end -->
-
-### 3. Run the benchmark
-
-<!-- guide:benchmark.execute start -->
-```bash
-llmdbenchmark \
-  --spec           guides/fast-model-actuation-${GUIDE_NAME} \
-  run \
-  --endpoint-url   "${ENDPOINT_URL}" \
-  --gateway-class  "${GATEWAY_CLASS}" \
-  --model          "${MODEL}" \
-  --namespace      "${NAMESPACE}" \
-  --harness        "${HARNESS}" \
-  --workload       "${WORKLOAD}" \
-  --analyze
-```
-<!-- guide:benchmark.execute end -->
+> A scale-up from zero should be a [hot start](../README.md#actuation-paths) — the fast path, waking the vLLM instance that step 9 put to sleep. For a `Qwen/Qwen3-32B` it takes 4.0 s mean pod startup against 85.3 s for a warm start ([benchmark results](./benchmark-results/qwen3-32b-h100/README.md#queue-based-autoscaling)). Which path you get depends on GPU assignment; see [wake latency](../README.md#3-demonstrate-sleepwake) in the FMA guide.
 
 ## Cleanup
 
 To remove all deployed components:
 
 > [!WARNING]
-> **Order matters.** Delete the KEDA `ScaledObject` first (so the HPA stops scaling the requester), then the model-server CRs and the requester Deployment, then wait for pods to drain while the dual-pods controller is still running to strip their finalizers, and only then remove the controllers. Removing the controller before the pods drain leaves finalizer-bound pods stuck in `Terminating` forever.
+> **Order matters.** Delete the KEDA `ScaledObject`s first (so the HPAs stop scaling the requesters), then the model-server CRs and the requester Deployments, then wait for pods to drain while the dual-pods controller is still running to strip their finalizers, and only then remove the controllers. Removing the controller before the pods drain leaves finalizer-bound pods stuck in `Terminating` forever.
 
 <!-- guide:cleanup start -->
 ```bash
-kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda/${INFRA_PROVIDER} --ignore-not-found=true
+kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda --ignore-not-found=true
 
-kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/platform/${INFRA_PROVIDER} --ignore-not-found=true
+kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver --ignore-not-found=true
 
 kubectl wait --for=delete pod -l app=fma-requester -n ${NAMESPACE} --timeout=120s
 
@@ -409,7 +381,13 @@ kubectl wait --for=delete pod -l app.kubernetes.io/component=launcher -n ${NAMES
 
 helm uninstall ${FMA_CHART_INSTANCE_NAME} -n ${NAMESPACE}
 
-helm uninstall ${GUIDE_NAME} -n ${NAMESPACE}
+kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing --ignore-not-found=true
+
+helm uninstall fma-keda-qwen3-8b fma-keda-qwen3-14b -n ${NAMESPACE}
+
+helm uninstall ipp -n ${NAMESPACE}
+
+kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/recipes/gateway/istio --ignore-not-found=true
 
 kubectl delete -n ${NAMESPACE} -f ${REPO_ROOT}/guides/fast-model-actuation/rbac/role.yaml --ignore-not-found=true
 
@@ -430,10 +408,7 @@ kubectl delete crd inferenceserverconfigs.fma.llm-d.ai launcherconfigs.fma.llm-d
 
 ## Benchmarking Reports
 
-Empirical benchmark reports measuring what FMA is worth under KEDA autoscaling. On
-identical hardware, each compares a **Baseline** of EPP + KEDA alone — no FMA, so
-every scale-up loads the model cold — against two FMA paths: **Warm** (new vLLM
-instance on a running launcher) and **Hot** (wake a sleeping vLLM).
+Empirical benchmark reports measuring what FMA is worth under KEDA autoscaling, each for a single model behind a standalone router. On identical hardware, each compares a **Baseline** of EPP + KEDA alone — no FMA, so every scale-up loads the model cold — against two FMA paths: **Warm** (new vLLM instance on a running launcher) and **Hot** (wake a sleeping vLLM).
 
 - [Qwen/Qwen3-14B on H100 and vLLM](./benchmark-results/qwen3-14b-h100/README.md) — queue-based autoscaling trigger
 - [Qwen/Qwen3-32B on H100 and vLLM](./benchmark-results/qwen3-32b-h100/README.md) — saturation-based and queue-based autoscaling triggers

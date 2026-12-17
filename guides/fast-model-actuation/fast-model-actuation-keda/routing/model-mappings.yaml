@@ -1,0 +1,23 @@
+# Base-model registrations for the Inference Payload Processor (IPP). IPP reads
+# ConfigMaps labelled inference.llm-d.ai/ipp-managed: "true"; for a request
+# whose body `model` equals a registered baseModel, it sets the
+# X-Gateway-Base-Model-Name header to that name, and httproutes.yaml matches the
+# header. A `model` that no ConfigMap registers gets an empty header and matches
+# no route.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen3-8b-model-mapping
+  labels:
+    inference.llm-d.ai/ipp-managed: "true"
+data:
+  baseModel: "Qwen/Qwen3-8B"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen3-14b-model-mapping
+  labels:
+    inference.llm-d.ai/ipp-managed: "true"
+data:
+  baseModel: "Qwen/Qwen3-14B"

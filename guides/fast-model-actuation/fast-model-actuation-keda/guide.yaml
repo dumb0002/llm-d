@@ -7,32 +7,23 @@ env:
     GUIDE_NAME: fast-model-actuation-keda
     NAMESPACE:  llm-d-fast-model-actuation-keda
 
-    # Namespace where Prometheus/monitoring runs and scrapes the EPP. On generic
-    # Kubernetes, the keda/k8s overlay's TriggerAuthentication reads the bundled
-    # Prometheus CA copied from here (see the guide's generic-Kubernetes note).
-    MONITORING_NAMESPACE: { default: "llm-d-monitoring" }
-
     # FMA controller/CRD/image version.
     FMA_VERSION:             { default: "0.8.0" }
     FMA_CHART_INSTANCE_NAME: fma
 
-    MODEL:           { default: "Qwen/Qwen3-0.6B" }
+    # Inference Payload Processor release: the git tag its Helm chart is cloned
+    # from and the image tag the chart deploys.
+    IPP_VERSION: { default: "v1.0.0" }
 
-    # Platform: selects platform/<INFRA_PROVIDER> (how the launcher reaches the
-    # GPUs -- see the base guide), router/monitoring-<INFRA_PROVIDER>.values.yaml
-    # (who scrapes the EPP: OpenShift user-workload monitoring vs Google Managed
-    # Prometheus) and keda/<INFRA_PROVIDER> (which Prometheus KEDA queries:
-    # Thanos Querier vs the GMP frontend).
-    INFRA_PROVIDER:  { default: ocp, values: [ocp, gke] }
+    # The two models, as clients name them in the request body. Each also
+    # appears in modelserver/models/<model>, router/<model>.values.yaml,
+    # keda/models/<model> and routing/; these variables drive only the
+    # verification requests.
+    MODEL_8B:  Qwen/Qwen3-8B
+    MODEL_14B: Qwen/Qwen3-14B
 
     # VERIFICATION
     CURL_TEST_IMAGE: { default: "cfmanteiga/alpine-bash-curl-jq:latest" }
-
-    # BENCHMARK
-    BENCHMARK_REF: main
-    HARNESS:       inference-perf
-    WORKLOAD:      shared_prefix_synthetic_heavy.yaml
-    GATEWAY_CLASS: { default: epponly, values: [epponly, gke, agentgateway, istio] }
 
   source: ["${REPO_ROOT}/guides/env.sh"]
 
@@ -104,119 +95,150 @@ deploy:
         kubectl wait --for=condition=available --timeout=120s \
           deployment "${FMA_CHART_INSTANCE_NAME}-launcher-populator" -n ${NAMESPACE}
 
-  standalone:
+  # The Istio Gateway recipe: a Gateway named llm-d-inference-gateway with a
+  # ClusterIP Service, labelled istio.io/enable-inference-extproc so Istio calls
+  # each InferencePool's EPP.
+  inference_gateway:
     - run: |
-        helm install ${GUIDE_NAME} \
-          ${ROUTER_STANDALONE_CHART} \
-          -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
-          -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${GUIDE_NAME}.values.yaml \
-          -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/monitoring-${INFRA_PROVIDER}.values.yaml \
-          -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
+        kubectl apply -k ${REPO_ROOT}/guides/recipes/gateway/istio -n ${NAMESPACE}
 
-  # Deploys the FMA custom resources (ISC/LauncherConfig/LauncherPopulationPolicy)
-  # AND the server-requesting pods together, at 1 replica -- NOT 0. The queue metric
-  # KEDA scales on is not emitted until the EPP has a ready backend, so starting at 0
-  # leaves KEDA nothing to read. Step 6 scales this to 0 instead.
-  # The rollout wait allows for a first pull of the launcher image (about 9 GB),
-  # which can take longer than five minutes on a node that has not run FMA before.
+        kubectl wait --for=condition=Programmed gateway/llm-d-inference-gateway \
+          -n ${NAMESPACE} --timeout=300s
+
+  # The IPP chart is not published to a chart registry, so it is installed from
+  # a clone of its repository at the release tag. provider.name=istio adds an
+  # EnvoyFilter that runs IPP on the Gateway ahead of route matching.
+  ipp:
+    - run: |
+        export IPP_SRC=$(mktemp -d)
+        git clone --depth 1 --branch ${IPP_VERSION} \
+          https://github.com/llm-d/llm-d-inference-payload-processor.git ${IPP_SRC}
+
+        helm upgrade --install ipp ${IPP_SRC}/config/charts/payload-processor \
+          --set provider.name=istio \
+          --set inferenceGateway.name=llm-d-inference-gateway \
+          --set payloadProcessor.image.tag=${IPP_VERSION} \
+          -n ${NAMESPACE}
+
+        kubectl rollout status deployment/payload-processor -n ${NAMESPACE} --timeout=180s
+
+  # One router release per model: an EPP with flow control enabled and an
+  # InferencePool named fma-keda-<model> that selects that model's requester
+  # pods. The chart's own HTTPRoute stays off (httpRoute.create defaults to
+  # false); the `routing` step adds header-matched routes instead.
+  routers:
+    - run: |
+        for model in qwen3-8b qwen3-14b; do
+          helm install fma-keda-${model} \
+            ${ROUTER_GATEWAY_CHART} \
+            -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
+            -f ${REPO_ROOT}/guides/recipes/router/features/monitoring.values.yaml \
+            -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/common.values.yaml \
+            -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${model}.values.yaml \
+            --set provider.name=istio \
+            -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
+        done
+
+  routing:
+    - run: kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
+
+  # Deploys the FMA custom resources (one LauncherConfig and
+  # LauncherPopulationPolicy, one InferenceServerConfig per model) AND one
+  # requester Deployment per model, each at 1 replica -- NOT 0. The queue metric
+  # KEDA scales on is not emitted until the EPP has a ready backend, so starting
+  # at 0 leaves KEDA nothing to read. The keda step scales these to 0 instead.
+  # The rollout waits allow for a first pull of the launcher image (about 9 GB)
+  # and a first download of each model (about 16 GB and 30 GB).
   modelserver:
     - run: |
-        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/platform/${INFRA_PROVIDER}
+        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver
 
-        kubectl rollout status deployment/fma-requester -n ${NAMESPACE} --timeout=900s
+        kubectl rollout status deployment/fma-requester-qwen3-8b -n ${NAMESPACE} --timeout=1800s
+        kubectl rollout status deployment/fma-requester-qwen3-14b -n ${NAMESPACE} --timeout=1800s
 
-  # KEDA scale-from-zero autoscaling of the requester Deployment. The ocp
-  # overlay carries the ScaledObject, its TriggerAuthentication, and the
-  # metrics-reader ServiceAccount + token (Thanos Querier); the gke overlay
-  # points the ScaledObject at the GMP frontend. Once Ready, KEDA owns the
-  # replica count.
+  # KEDA scale-from-zero autoscaling of both requester Deployments: one
+  # ScaledObject per model, plus their shared TriggerAuthentication and
+  # metrics-reader ServiceAccount + token (Thanos Querier). Once Ready, KEDA owns
+  # the replica counts.
   keda:
     - run: |
-        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda/${INFRA_PROVIDER}
+        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda
 
-        kubectl wait --for=condition=Ready --timeout=120s \
-          scaledobject/${GUIDE_NAME}-queue -n ${NAMESPACE}
+        for model in qwen3-8b qwen3-14b; do
+          kubectl wait --for=condition=Ready --timeout=120s \
+            scaledobject/${GUIDE_NAME}-${model} -n ${NAMESPACE}
+        done
     # Reaching 0 is what proves the metric pipeline works -- Ready only means KEDA
     # accepted the trigger. Budget covers cooldownPeriod + the HPA's scaleDown
     # stabilization window (30s each) plus polling slack.
     - run: |
-        kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
-          deployment/fma-requester -n ${NAMESPACE} --timeout=240s
+        for model in qwen3-8b qwen3-14b; do
+          kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
+            deployment/fma-requester-${model} -n ${NAMESPACE} --timeout=240s
+        done
 
-        kubectl get deployment/fma-requester -n ${NAMESPACE}
+        kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
 
 verify:
   endpoint:
-    standalone:
-      - run: export IP=$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')
+    gateway:
+      - run: |
+          export GATEWAY_HOST=$(kubectl get gateway llm-d-inference-gateway -n ${NAMESPACE} \
+            -o jsonpath='{.status.addresses[0].value}')
   tests:
     request:
-      # Scale-from-zero check: the pool is at 0, so this request is the demand
-      # signal. EPP holds it in the flow-control queue while KEDA activates,
-      # scales 0->1, and FMA brings vLLM up, then serves it -- so one request
-      # with a long --max-time blocks through the whole transition. No retry loop.
-      # Should be a hot start: step 6's scale-down left a sleeping vLLM instance to
-      # wake, though which path FMA takes depends on GPU assignment.
+      # Scale-from-zero check for each model in turn: both pools are at 0, so
+      # each request is the demand signal for its model. The client names only
+      # the model in the body; IPP turns it into the routing header, the
+      # HTTPRoute picks the pool, and that pool's EPP holds the request in its
+      # flow-control queue while KEDA scales 0->1 and FMA brings vLLM up. One
+      # request per model with a long --max-time blocks through the whole
+      # transition. No retry loop. The response's `model` must be the one asked
+      # for, which shows the request reached the right pool.
       - run: |
           kubectl run curl-test --rm -i --restart=Never \
             --image=${CURL_TEST_IMAGE} \
             --namespace="${NAMESPACE}" \
             --pod-running-timeout=180s \
-            --env="IP=${IP}" \
-            --env="MODEL=${MODEL}" \
+            --env="GATEWAY_HOST=${GATEWAY_HOST}" \
+            --env="MODELS=${MODEL_8B} ${MODEL_14B}" \
             -- /bin/sh -c '
               set -e
-              code=$(curl -sS -o /tmp/body -w "%{http_code}" --max-time 600 \
-                -X POST "http://${IP}/v1/completions" \
-                -H "Content-Type: application/json" \
-                -d "{\"model\": \"${MODEL}\", \"prompt\": \"The capital of France is,\", \"max_tokens\": 10}")
-              echo "HTTP ${code}"
-              jq . /tmp/body || cat /tmp/body
-              [ "${code}" = "200" ] || { echo "expected HTTP 200, got ${code}" >&2; exit 1; }
-              jq -e ".choices[0].text | length > 0" /tmp/body >/dev/null \
-                || { echo "no completion text in response" >&2; exit 1; }'
-
-benchmark:
-  setup:
-    - run: |
-        curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/${BENCHMARK_REF}/install.sh | bash
-        cd llm-d-benchmark
-        source .venv/bin/activate
-        llmdbenchmark --version
-  endpoint:
-    standalone:
-      - run: export ENDPOINT_URL="http://$(kubectl get service ${GUIDE_NAME}-epp -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')"
-  execute:
-    - run: |
-        llmdbenchmark \
-          --spec           guides/fast-model-actuation-${GUIDE_NAME} \
-          run \
-          --endpoint-url   "${ENDPOINT_URL}" \
-          --gateway-class  "${GATEWAY_CLASS}" \
-          --model          "${MODEL}" \
-          --namespace      "${NAMESPACE}" \
-          --harness        "${HARNESS}" \
-          --workload       "${WORKLOAD}" \
-          --analyze
+              for model in ${MODELS}; do
+                echo "== ${model}"
+                code=$(curl -sS -o /tmp/body -w "%{http_code}" --max-time 600 \
+                  -X POST "http://${GATEWAY_HOST}/v1/completions" \
+                  -H "Content-Type: application/json" \
+                  -d "{\"model\": \"${model}\", \"prompt\": \"The capital of France is,\", \"max_tokens\": 10}")
+                echo "HTTP ${code}"
+                jq . /tmp/body || cat /tmp/body
+                [ "${code}" = "200" ] || { echo "expected HTTP 200, got ${code}" >&2; exit 1; }
+                jq -e --arg m "${model}" ".model == \$m" /tmp/body >/dev/null \
+                  || { echo "response is not from ${model}" >&2; exit 1; }
+                jq -e ".choices[0].text | length > 0" /tmp/body >/dev/null \
+                  || { echo "no completion text in response" >&2; exit 1; }
+              done'
 
 cleanup:
-  # Order matters. Delete the KEDA ScaledObject/TriggerAuth FIRST so the HPA stops
-  # scaling the requester while we tear it down.
-  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda/${INFRA_PROVIDER} --ignore-not-found=true
-  # Then the model-server CRs and the requester Deployment (the platform overlay
-  # over modelserver/):
-  # this unbinds the requester/provider pairs and tells the controller to tear
-  # down the launcher pods.
-  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/platform/${INFRA_PROVIDER} --ignore-not-found=true
+  # Order matters. Delete the KEDA ScaledObjects/TriggerAuth FIRST so the HPAs
+  # stop scaling the requesters while we tear them down.
+  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda --ignore-not-found=true
+  # Then the model-server CRs and the requester Deployments: this unbinds the
+  # requester/provider pairs and tells the controller to tear down the launcher
+  # pods.
+  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver --ignore-not-found=true
   # Wait for pods to drain while the controller is still running to strip their
   # finalizers. If the controller is removed first, finalizer-bound pods get stuck
   # in Terminating forever.
   - run: kubectl wait --for=delete pod -l app=fma-requester -n ${NAMESPACE} --timeout=120s
   - run: kubectl wait --for=delete pod -l app.kubernetes.io/component=launcher -n ${NAMESPACE} --timeout=120s
-  # Only after the pods have drained, remove the controllers, then the router and
-  # the cluster-scoped RBAC.
+  # Only after the pods have drained, remove the controllers, then the routing
+  # layer, the routers, IPP, the Gateway and the RBAC.
   - run: helm uninstall ${FMA_CHART_INSTANCE_NAME} -n ${NAMESPACE}
-  - run: helm uninstall ${GUIDE_NAME} -n ${NAMESPACE}
+  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing --ignore-not-found=true
+  - run: helm uninstall fma-keda-qwen3-8b fma-keda-qwen3-14b -n ${NAMESPACE}
+  - run: helm uninstall ipp -n ${NAMESPACE}
+  - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/recipes/gateway/istio --ignore-not-found=true
   # Namespaced RBAC for this guide (Role + ServiceAccount from rbac/role.yaml,
   # plus the imperatively-created RoleBinding).
   - run: kubectl delete -n ${NAMESPACE} -f ${REPO_ROOT}/guides/fast-model-actuation/rbac/role.yaml --ignore-not-found=true

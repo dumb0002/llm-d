@@ -1,0 +1,234 @@
+"""Render and wiring regression for the FMA + KEDA guide.
+
+The guide serves two models behind one Gateway. For each model the same names
+must line up across five layers, or requests reach the wrong pool, KEDA reads
+the wrong queue, or the requester never binds to a vLLM instance:
+
+  routing/       IPP baseModel == HTTPRoute header value, route -> pool name
+  router/        Helm release (= InferencePool name) selects llm-d.ai/model
+  modelserver/   requester Deployment carries that label and names its
+                 InferenceServerConfig, whose --model is the IPP baseModel
+  keda/          ScaledObject scales that requester on that pool's queue
+
+The keda/ overlay also patches the upstream keda-epp queue ScaledObject by kind
+only (its name is the envsubst placeholder ${SCALEDOBJECT_NAME}); a regression
+there would leak ${...} placeholders into the render.
+"""
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import guide  # noqa: E402
+
+GUIDE_DIR = REPO_ROOT / "guides/fast-model-actuation/fast-model-actuation-keda"
+DATA = yaml.safe_load((GUIDE_DIR / "guide.yaml").read_text())
+NAMESPACE = DATA["env"]["static"]["NAMESPACE"]
+MODELS = ["qwen3-8b", "qwen3-14b"]
+
+
+def _render(overlay: str) -> list[dict]:
+    path = GUIDE_DIR / overlay
+    if kubectl := shutil.which("kubectl"):
+        cmd = [kubectl, "kustomize", str(path)]
+    elif kustomize := shutil.which("kustomize"):
+        cmd = [kustomize, "build", str(path)]
+    else:
+        pytest.skip("kubectl or kustomize is required for the render regression")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "${" not in result.stdout
+    return [x for x in yaml.safe_load_all(result.stdout) if x]
+
+
+def _named(docs: list[dict], kind: str) -> dict[str, dict]:
+    return {x["metadata"]["name"]: x for x in docs if x["kind"] == kind}
+
+
+def _emitted_calls(tmp_path: Path) -> list[str]:
+    """Run the deploy and cleanup script CI emits, with kubectl/helm/git stubbed."""
+    script = guide.emit_script(
+        DATA, ["env", "deploy", "cleanup"], {"REPO_ROOT": str(REPO_ROOT)}, contexts={"ci"},
+    )
+    calls = tmp_path / "calls"
+    stubs = (
+        f'kubectl() {{ echo "kubectl $*" >> "{calls}"; }}\n'
+        f'helm() {{ echo "helm $*" >> "{calls}"; }}\n'
+        f'git() {{ case "$1" in rev-parse) command git "$@";; '
+        f'*) echo "git $*" >> "{calls}";; esac; }}\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", stubs + script], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return calls.read_text().splitlines()
+
+
+def _router_releases(calls: list[str]) -> dict[str, list[str]]:
+    """Router release name -> the values files it is installed with."""
+    releases = {}
+    for call in calls:
+        if call.startswith("helm install ") and "llm-d-router-gateway" in call:
+            argv = call.split()
+            releases[argv[2]] = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
+    return releases
+
+
+def _pool_selector(values_files: list[str]) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for path in values_files:
+        values = yaml.safe_load(Path(path).read_text()) or {}
+        labels |= values.get("router", {}).get("modelServers", {}).get("matchLabels", {})
+    return labels
+
+
+def _pod_labels(deployment: dict) -> dict[str, str]:
+    return deployment["spec"]["template"]["metadata"]["labels"]
+
+
+def test_router_release_per_model_selects_only_its_requesters(tmp_path):
+    releases = _router_releases(_emitted_calls(tmp_path))
+    assert sorted(releases) == sorted(f"fma-keda-{m}" for m in MODELS)
+    requesters = _named(_render("modelserver"), "Deployment")
+    for model in MODELS:
+        selector = _pool_selector(releases[f"fma-keda-{model}"])
+        assert selector == {
+            "llm-d.ai/guide": "fast-model-actuation-keda",
+            "llm-d.ai/model": model,
+        }
+        for other in MODELS:
+            matches = selector.items() <= _pod_labels(requesters[f"fma-requester-{other}"]).items()
+            assert matches == (other == model), (model, other)
+
+
+def test_requesters_name_their_model_config_and_share_one_launcher_config():
+    docs = _render("modelserver")
+    requesters = _named(docs, "Deployment")
+    iscs = _named(docs, "InferenceServerConfig")
+    launcher_configs = _named(docs, "LauncherConfig")
+    assert sorted(requesters) == sorted(f"fma-requester-{m}" for m in MODELS)
+    assert sorted(iscs) == sorted(f"fma-isc-{m}" for m in MODELS)
+    assert list(launcher_configs) == ["fma-launcher"]
+    assert launcher_configs["fma-launcher"]["spec"]["maxInstances"] >= len(MODELS)
+    for model in MODELS:
+        dep = requesters[f"fma-requester-{model}"]
+        assert dep["spec"]["replicas"] == 1
+        # Disjoint selectors: the two Deployments share app: fma-requester.
+        assert dep["spec"]["selector"]["matchLabels"] == {
+            "app": "fma-requester",
+            "llm-d.ai/model": model,
+        }
+        annotations = dep["spec"]["template"]["metadata"]["annotations"]
+        assert annotations["dual-pods.llm-d.ai/inference-server-config"] == f"fma-isc-{model}"
+        assert iscs[f"fma-isc-{model}"]["spec"]["launcherConfigName"] == "fma-launcher"
+
+
+def test_routes_match_the_ipp_base_model_of_their_pools_model():
+    routing = _render("routing")
+    mappings = _named(routing, "ConfigMap")
+    routes = _named(routing, "HTTPRoute")
+    iscs = _named(_render("modelserver"), "InferenceServerConfig")
+    for model in MODELS:
+        options = iscs[f"fma-isc-{model}"]["spec"]["modelServerConfig"]["options"].split()
+        served = options[options.index("--model") + 1]
+        mapping = mappings[f"{model}-model-mapping"]
+        assert mapping["metadata"]["labels"]["inference.llm-d.ai/ipp-managed"] == "true"
+        assert mapping["data"]["baseModel"] == served
+        route = routes[model]["spec"]
+        assert route["parentRefs"][0]["name"] == "llm-d-inference-gateway"
+        (rule,) = route["rules"]
+        (match,) = rule["matches"]
+        assert match["headers"] == [
+            {"type": "Exact", "name": "X-Gateway-Base-Model-Name", "value": served}
+        ]
+        assert rule["backendRefs"] == [{
+            "group": "inference.networking.k8s.io",
+            "kind": "InferencePool",
+            "name": f"fma-keda-{model}",
+        }]
+
+
+def test_scaledobjects_scale_each_requester_on_its_pools_queue():
+    scaled = _named(_render("keda"), "ScaledObject")
+    assert sorted(scaled) == sorted(f"fast-model-actuation-keda-{m}" for m in MODELS)
+    for model in MODELS:
+        obj = scaled[f"fast-model-actuation-keda-{model}"]
+        # The guide applies with `kubectl apply -n ${NAMESPACE} -k`.
+        assert "namespace" not in obj["metadata"]
+        spec = obj["spec"]
+        assert spec["scaleTargetRef"]["name"] == f"fma-requester-{model}"
+        assert spec["minReplicaCount"] == 0
+        assert spec["maxReplicaCount"] == 2
+        assert spec["cooldownPeriod"] == 30
+        # The scale-down window the guide's 240s scale-to-zero wait budgets for.
+        behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
+        assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 30
+        (trigger,) = spec["triggers"]
+        assert trigger["metadata"]["query"].strip() == (
+            f'sum(llm_d_epp_flow_control_queue_size{{inference_pool="fma-keda-{model}"}})'
+        )
+        assert trigger["metadata"]["serverAddress"] == (
+            "https://thanos-querier.openshift-monitoring.svc.cluster.local:9091"
+        )
+        assert trigger["metadata"]["authModes"] == "bearer"
+        assert trigger["authenticationRef"] == {"name": "keda-prometheus-auth"}
+
+
+def test_keda_auth_is_shared_and_namespace_free():
+    docs = _render("keda")
+    (auth,) = [x for x in docs if x["kind"] == "TriggerAuthentication"]
+    assert auth["metadata"]["name"] == "keda-prometheus-auth"
+    assert "namespace" not in auth["metadata"]
+    # The guide's RBAC step creates a namespace-unique ClusterRoleBinding instead.
+    assert not [x for x in docs if x["kind"] == "ClusterRoleBinding"]
+
+
+def test_ipp_and_routers_target_the_istio_gateway(tmp_path):
+    calls = _emitted_calls(tmp_path)
+    version = DATA["env"]["static"]["IPP_VERSION"]["default"]
+    (clone,) = [x for x in calls if x.startswith("git clone ")]
+    assert f"--branch {version}" in clone
+    (install,) = [x for x in calls if x.startswith("helm upgrade --install ipp ")]
+    assert "--set provider.name=istio" in install
+    assert "--set inferenceGateway.name=llm-d-inference-gateway" in install
+    assert f"--set payloadProcessor.image.tag={version}" in install
+    for release in _router_releases(calls):
+        (call,) = [x for x in calls if x.startswith(f"helm install {release} ")]
+        assert "--set provider.name=istio" in call
+        # The chart's own catch-all HTTPRoute would conflict with routing/.
+        assert "httpRoute.create" not in call
+
+
+def test_waits_name_the_rendered_objects(tmp_path):
+    calls = _emitted_calls(tmp_path)
+    waited = {
+        m.group(1) for x in calls
+        if (m := re.search(r"--for=condition=Ready .*scaledobject/(\S+)", x))
+    }
+    assert waited == set(_named(_render("keda"), "ScaledObject"))
+    rolled = {
+        m.group(1) for x in calls
+        if (m := re.search(r"rollout status deployment/(fma-requester\S*)", x))
+    }
+    assert rolled == set(_named(_render("modelserver"), "Deployment"))
+
+
+def test_cleanup_drains_pods_before_removing_the_controllers(tmp_path):
+    calls = _emitted_calls(tmp_path)
+    order = [
+        f"kubectl delete -n {NAMESPACE} -k {GUIDE_DIR / 'keda'} --ignore-not-found=true",
+        f"kubectl delete -n {NAMESPACE} -k {GUIDE_DIR / 'modelserver'} --ignore-not-found=true",
+        f"kubectl wait --for=delete pod -l app=fma-requester -n {NAMESPACE} --timeout=120s",
+        f"kubectl wait --for=delete pod -l app.kubernetes.io/component=launcher"
+        f" -n {NAMESPACE} --timeout=120s",
+        f"helm uninstall fma -n {NAMESPACE}",
+    ]
+    positions = [calls.index(x) for x in order]
+    assert positions == sorted(positions)

@@ -1,0 +1,15 @@
+apiVersion: fma.llm-d.ai/v1alpha1
+kind: InferenceServerConfig
+metadata:
+  # nameSuffix in kustomization.yaml makes this fma-isc-qwen3-8b.
+  name: fma-isc
+spec:
+  # TCP-proxy style (FMA #831): ports come from the LauncherConfig pool and
+  # routing labels live on the requester Pod -- not here.
+  # --gpu-memory-utilization 0.8 leaves GPU memory for a sleeping instance of
+  # the other model on the same GPU.
+  modelServerConfig:
+    options: "--model Qwen/Qwen3-8B --enable-sleep-mode --gpu-memory-utilization 0.8"
+    env_vars:
+      VLLM_LOGGING_LEVEL: "INFO"
+  launcherConfigName: "fma-launcher"
