@@ -1,5 +1,5 @@
-# Qwen/Qwen3-14B: scale fma-requester-qwen3-14b on the flow-control queue of the
-# fma-keda-qwen3-14b InferencePool.
+# Model A (${MODEL_A}): scale fma-requester-model-a on the flow-control queue of the
+# fma-keda-model-a InferencePool.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -14,11 +14,11 @@ patches:
     patch: |-
       - op: replace
         path: /metadata/name
-        value: fast-model-actuation-keda-qwen3-14b
+        value: fast-model-actuation-keda-model-a
       - op: replace
         path: /spec/scaleTargetRef/name
-        value: fma-requester-qwen3-14b
+        value: fma-requester-model-a
       - op: replace
         path: /spec/triggers/0/metadata/query
         value: |
-          sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-qwen3-14b"})
+          sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-a"})

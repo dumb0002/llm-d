@@ -1,6 +1,8 @@
 """Render and wiring regression for the FMA + KEDA guide.
 
-The guide serves two models behind one Gateway. For each model the same names
+The guide serves two models behind one Gateway, in the fixed slots model-a and
+model-b; MODEL_A and MODEL_B set the Hugging Face model each slot serves and are
+rendered into modelserver/ and routing/ by envsubst. For each slot the same names
 must line up across five layers, or requests reach the wrong pool, KEDA reads
 the wrong queue, or the requester never binds to a vLLM instance:
 
@@ -31,10 +33,17 @@ import guide  # noqa: E402
 GUIDE_DIR = REPO_ROOT / "guides/fast-model-actuation/fast-model-actuation-keda"
 DATA = yaml.safe_load((GUIDE_DIR / "guide.yaml").read_text())
 NAMESPACE = DATA["env"]["static"]["NAMESPACE"]
-MODELS = ["qwen3-8b", "qwen3-14b"]
+MODELS = ["model-a", "model-b"]
+# Slot -> the guide.yaml variable naming the Hugging Face model it serves.
+MODEL_VARS = {"model-a": "MODEL_A", "model-b": "MODEL_B"}
+DEFAULT_MODELS = {
+    var: DATA["env"]["static"][var]["default"] for var in MODEL_VARS.values()
+}
 
 
-def _render(overlay: str) -> list[dict]:
+def _render(overlay: str, models: dict[str, str] = DEFAULT_MODELS) -> list[dict]:
+    """Render an overlay as the guide applies it: kustomize, then envsubst of
+    MODEL_A and MODEL_B only."""
     path = GUIDE_DIR / overlay
     if kubectl := shutil.which("kubectl"):
         cmd = [kubectl, "kustomize", str(path)]
@@ -44,8 +53,11 @@ def _render(overlay: str) -> list[dict]:
         pytest.skip("kubectl or kustomize is required for the render regression")
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert "${" not in result.stdout
-    return [x for x in yaml.safe_load_all(result.stdout) if x]
+    rendered = result.stdout
+    for var, value in models.items():
+        rendered = rendered.replace(f"${{{var}}}", value)
+    assert "${" not in rendered
+    return [x for x in yaml.safe_load_all(rendered) if x]
 
 
 def _named(docs: list[dict], kind: str) -> dict[str, dict]:
@@ -153,6 +165,31 @@ def test_routes_match_the_ipp_base_model_of_their_pools_model():
             "kind": "InferencePool",
             "name": f"fma-keda-{model}",
         }]
+
+
+@pytest.mark.parametrize("overlay", ["modelserver", "routing"])
+def test_overlays_are_applied_through_envsubst_of_the_model_variables(overlay):
+    script = guide.emit_script(DATA, ["deploy"], {"REPO_ROOT": str(REPO_ROOT)}, contexts={"ci"})
+    expected = (
+        f"kubectl kustomize ${{REPO_ROOT}}/guides/fast-model-actuation/${{GUIDE_NAME}}/{overlay} \\\n"
+        "  | envsubst '${MODEL_A} ${MODEL_B}' \\\n"
+        "  | kubectl apply -n ${NAMESPACE} -f -"
+    )
+    assert expected in script
+
+
+def test_model_variables_reach_vllm_ipp_and_routes():
+    models = {"MODEL_A": "example-org/model-one", "MODEL_B": "example-org/model-two"}
+    iscs = _named(_render("modelserver", models), "InferenceServerConfig")
+    routing = _render("routing", models)
+    mappings = _named(routing, "ConfigMap")
+    routes = _named(routing, "HTTPRoute")
+    for slot, var in MODEL_VARS.items():
+        options = iscs[f"fma-isc-{slot}"]["spec"]["modelServerConfig"]["options"].split()
+        assert options[options.index("--model") + 1] == models[var]
+        assert mappings[f"{slot}-model-mapping"]["data"]["baseModel"] == models[var]
+        (rule,) = routes[slot]["spec"]["rules"]
+        assert rule["matches"][0]["headers"][0]["value"] == models[var]
 
 
 def test_scaledobjects_scale_each_requester_on_its_pools_queue():

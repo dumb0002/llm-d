@@ -2,7 +2,7 @@
 
 ## Overview
 
-This guide combines [Fast Model Actuation (FMA)](../README.md) with **scale-from-zero autoscaling via KEDA** for two models, `Qwen/Qwen3-8B` and `Qwen/Qwen3-14B`, behind one Gateway endpoint. A client names the model in the request body and needs no other configuration: the **Inference Payload Processor (IPP)** reads the body's `model` field and sets a routing header, and the Gateway's `HTTPRoute`s match that header to send the request to the model's `InferencePool`.
+This guide combines [Fast Model Actuation (FMA)](../README.md) with **scale-from-zero autoscaling via KEDA** for two models, set by `MODEL_A` and `MODEL_B` (`Qwen/Qwen3-8B` and `Qwen/Qwen3-14B` by default), behind one Gateway endpoint. A client names the model in the request body and needs no other configuration: the **Inference Payload Processor (IPP)** reads the body's `model` field and sets a routing header, and the Gateway's `HTTPRoute`s match that header to send the request to the model's `InferencePool`.
 
 Each model has its own `InferencePool` and Endpoint Picker (EPP), since a pool serves one base model, and its own KEDA `ScaledObject`. Each `ScaledObject` scales that model's FMA `server-requesting` Deployment on its EPP's flow-control metrics, all the way down to **zero** when the model is idle and back up on the first queued request. Each requesting pod reserves a GPU and drives the FMA controllers to bring a vLLM instance online via a **hot or warm start**; scaling to zero releases the GPU and puts the vLLM to sleep.
 (See the [FMA guide](../README.md#actuation-paths) for what hot and warm start mean.)
@@ -10,23 +10,23 @@ Each model has its own `InferencePool` and Endpoint Picker (EPP), since a pool s
 Both models share one FMA `LauncherConfig`, so one launcher pod can hold a vLLM instance of each model, one awake and one asleep, and wake whichever model the next request asks for.
 
 ```text
-client  {"model": "Qwen/Qwen3-14B", ...}
+client  {"model": "<MODEL_B>", ...}
    |
    v
 Gateway llm-d-inference-gateway (Istio)
-   |-- IPP: body "model" -> header X-Gateway-Base-Model-Name: Qwen/Qwen3-14B
-   |-- HTTPRoute qwen3-14b matches the header
+   |-- IPP: body "model" -> header X-Gateway-Base-Model-Name: <MODEL_B>
+   |-- HTTPRoute model-b matches the header
    v
-InferencePool fma-keda-qwen3-14b -- EPP (flow control) -- KEDA scales fma-requester-qwen3-14b
+InferencePool fma-keda-model-b -- EPP (flow control) -- KEDA scales fma-requester-model-b
    v
-requester pod -> launcher pod (vLLM: Qwen3-14B awake, Qwen3-8B asleep)
+requester pod -> launcher pod (vLLM: MODEL_B awake, MODEL_A asleep)
 ```
 
 ## Configuration
 
 | Parameter                | Value                                                        |
 | ------------------------ | ------------------------------------------------------------ |
-| Models                   | [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), [Qwen/Qwen3-14B](https://huggingface.co/Qwen/Qwen3-14B) |
+| Models                   | `MODEL_A` (default [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B)), `MODEL_B` (default [Qwen/Qwen3-14B](https://huggingface.co/Qwen/Qwen3-14B)) |
 | Platform                 | OpenShift, with Istio as the Gateway implementation          |
 | Request routing          | IPP (`base-model-to-header`) + one `HTTPRoute` per model      |
 | Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
@@ -62,7 +62,7 @@ git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANC
 <!-- llm-d-cicd:skip end -->
 <!-- guide:prerequisites.clone end -->
 
-- Set the guide specific environment variables:
+- Set the guide specific environment variables. To serve other models, set `MODEL_A` and `MODEL_B` to their Hugging Face IDs; see [Choosing the models](#choosing-the-models).
 
 <!-- guide:env.static start -->
 ```bash
@@ -72,8 +72,8 @@ export NAMESPACE=llm-d-fast-model-actuation-keda
 export FMA_VERSION=0.8.0
 export FMA_CHART_INSTANCE_NAME=fma
 export IPP_VERSION=v1.0.0
-export MODEL_8B=Qwen/Qwen3-8B
-export MODEL_14B=Qwen/Qwen3-14B
+export MODEL_A=Qwen/Qwen3-8B
+export MODEL_B=Qwen/Qwen3-14B
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
 ```
 <!-- guide:env.static end -->
@@ -115,6 +115,15 @@ kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1 \
 kubectl create namespace ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
 ```
 <!-- guide:prerequisites.namespace end -->
+
+### Choosing the models
+
+The guide has two fixed model slots, `model-a` and `model-b`, and every Kubernetes object it creates for a model is named after its slot: `fma-isc-model-a`, `fma-requester-model-a`, the `fma-keda-model-a` router release and `InferencePool`, the `model-a` `HTTPRoute` and the `fast-model-actuation-keda-model-a` `ScaledObject`. `MODEL_A` and `MODEL_B` set the Hugging Face model each slot serves. The `modelserver` and `routing` steps pipe their manifests through `envsubst`, which writes the two values into the vLLM `--model` option, the IPP model registrations and the `HTTPRoute` header matches. No other file changes.
+
+The two models must fit together on the hardware:
+
+- **GPU memory** — Each `InferenceServerConfig` runs vLLM with `--gpu-memory-utilization 0.8`, and a sleeping instance of the other model shares that GPU.
+- **Launcher memory** — A sleeping instance's weights move into the launcher's main memory, and the launcher's 96 GiB limit ([`modelserver/shared`](./modelserver/shared/kustomization.yaml)) must hold both models' weights at once.
 
 > [!NOTE]
 > **Fast Model Actuation** — This guide reuses the base [Fast Model Actuation guide](../README.md)'s `LauncherConfig`, `LauncherPopulationPolicy` and server-requesting `Deployment` as a kustomize base, adds one `InferenceServerConfig` per model, and stands up its own FMA controllers. You do not need to deploy the base guide separately.
@@ -225,17 +234,17 @@ kubectl rollout status deployment/payload-processor -n ${NAMESPACE} --timeout=18
 
 ### 6. Deploy One llm-d Router per Model
 
-Each release creates an EPP and an `InferencePool` named `fma-keda-<model>`. The shared values ([`router/common.values.yaml`](./router/common.values.yaml)) enable the EPP `flowControl` feature gate, so the flow-control queue-depth metric is emitted for KEDA to scale on and requests enqueue when no backend is ready yet, and point the pool at the requesters' TCP proxy on port 8000. The per-model values add the model's `llm-d.ai/model` label to the pool selector. The [monitoring values](../../recipes/router/features/monitoring.values.yaml) create a `ServiceMonitor` for each EPP, and `provider.name=istio` adds a `DestinationRule` for Istio's TLS connection to the EPP.
+Each release creates an EPP and an `InferencePool` named `fma-keda-<slot>`, where `<slot>` is `model-a` or `model-b`. The shared values ([`router/common.values.yaml`](./router/common.values.yaml)) enable the EPP `flowControl` feature gate, so the flow-control queue-depth metric is emitted for KEDA to scale on and requests enqueue when no backend is ready yet, and point the pool at the requesters' TCP proxy on port 8000. The per-slot values add the slot's `llm-d.ai/model` label to the pool selector. The [monitoring values](../../recipes/router/features/monitoring.values.yaml) create a `ServiceMonitor` for each EPP, and `provider.name=istio` adds a `DestinationRule` for Istio's TLS connection to the EPP.
 
 <!-- guide:deploy.routers start -->
 ```bash
-for model in qwen3-8b qwen3-14b; do
-  helm install fma-keda-${model} \
+for slot in model-a model-b; do
+  helm install fma-keda-${slot} \
     ${ROUTER_GATEWAY_CHART} \
     -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
     -f ${REPO_ROOT}/guides/recipes/router/features/monitoring.values.yaml \
     -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/common.values.yaml \
-    -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${model}.values.yaml \
+    -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${slot}.values.yaml \
     --set provider.name=istio \
     -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
 done
@@ -248,14 +257,16 @@ Apply the IPP model registrations and one `HTTPRoute` per model from [`routing/`
 
 | Request body `model` | IPP header `X-Gateway-Base-Model-Name` | `HTTPRoute` | `InferencePool` |
 | -------------------- | -------------------------------------- | ----------- | --------------- |
-| `Qwen/Qwen3-8B`      | `Qwen/Qwen3-8B`                        | `qwen3-8b`  | `fma-keda-qwen3-8b` |
-| `Qwen/Qwen3-14B`     | `Qwen/Qwen3-14B`                       | `qwen3-14b` | `fma-keda-qwen3-14b` |
+| `${MODEL_A}`         | `${MODEL_A}`                           | `model-a`   | `fma-keda-model-a` |
+| `${MODEL_B}`         | `${MODEL_B}`                           | `model-b`   | `fma-keda-model-b` |
 
 A request whose `model` is not registered gets an empty header and matches no route. Each route's 600s request timeout covers a request that waits in the EPP's queue during a scale-from-zero.
 
 <!-- guide:deploy.routing start -->
 ```bash
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing \
+  | envsubst '${MODEL_A} ${MODEL_B}' \
+  | kubectl apply -n ${NAMESPACE} -f -
 ```
 <!-- guide:deploy.routing end -->
 
@@ -264,16 +275,18 @@ kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUID
 Apply the FMA custom resources and both requester Deployments in a single apply from [`modelserver/`](./modelserver/kustomization.yaml):
 
 - `shared/` — the base guide's `LauncherConfig` and `LauncherPopulationPolicy`. The `LauncherConfig` allows two vLLM instances per launcher, and its launcher memory limit holds both models' weights while they sleep.
-- `models/qwen3-8b/`, `models/qwen3-14b/` — the model's `InferenceServerConfig` (`fma-isc-<model>`, with `--gpu-memory-utilization 0.8` so a sleeping instance of the other model fits on the same GPU) and its requester Deployment (`fma-requester-<model>`, labelled `llm-d.ai/model: <model>`).
+- `models/model-a/`, `models/model-b/` — the slot's `InferenceServerConfig` (`fma-isc-<slot>`, running `${MODEL_A}` or `${MODEL_B}`, with `--gpu-memory-utilization 0.8` so a sleeping instance of the other model fits on the same GPU) and its requester Deployment (`fma-requester-<slot>`, labelled `llm-d.ai/model: <slot>`).
 
 This creates 1 [server-requesting pod](../README.md#overview) per model, each reserving a GPU, and the FMA controllers bind each to a [launcher pod](../README.md#overview) that runs the vLLM instance. KEDA takes over the replica counts in [step 9](#9-enable-scale-from-zero-autoscaling-keda).
 
 <!-- guide:deploy.modelserver start -->
 ```bash
-kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
+  | envsubst '${MODEL_A} ${MODEL_B}' \
+  | kubectl apply -n ${NAMESPACE} -f -
 
-kubectl rollout status deployment/fma-requester-qwen3-8b -n ${NAMESPACE} --timeout=1800s
-kubectl rollout status deployment/fma-requester-qwen3-14b -n ${NAMESPACE} --timeout=1800s
+kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
+kubectl rollout status deployment/fma-requester-model-b -n ${NAMESPACE} --timeout=1800s
 ```
 <!-- guide:deploy.modelserver end -->
 
@@ -283,8 +296,8 @@ Apply the KEDA layer from [`keda/`](./keda/kustomization.yaml): one `ScaledObjec
 
 | `ScaledObject`                         | Scales                     | Query                                                                     |
 | -------------------------------------- | -------------------------- | ------------------------------------------------------------------------- |
-| `fast-model-actuation-keda-qwen3-8b`   | `fma-requester-qwen3-8b`   | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-qwen3-8b"})`  |
-| `fast-model-actuation-keda-qwen3-14b`  | `fma-requester-qwen3-14b`  | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-qwen3-14b"})` |
+| `fast-model-actuation-keda-model-a`   | `fma-requester-model-a`   | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-a"})`  |
+| `fast-model-actuation-keda-model-b`  | `fma-requester-model-b`  | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-b"})` |
 
 No traffic has arrived yet, so both EPP flow-control queues read 0 and KEDA scales both requester Deployments to zero, deleting their server-requesting pods — releasing the GPUs and putting the vLLM instances to sleep, while the launchers stay running. The second wait blocks until both replica counts reach **0**, about a minute each with this guide's shortened delays (`cooldownPeriod` 30s, then the HPA's 30s stabilization window):
 
@@ -292,14 +305,14 @@ No traffic has arrived yet, so both EPP flow-control queues read 0 and KEDA scal
 ```bash
 kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda
 
-for model in qwen3-8b qwen3-14b; do
+for slot in model-a model-b; do
   kubectl wait --for=condition=Ready --timeout=120s \
-    scaledobject/${GUIDE_NAME}-${model} -n ${NAMESPACE}
+    scaledobject/${GUIDE_NAME}-${slot} -n ${NAMESPACE}
 done
 
-for model in qwen3-8b qwen3-14b; do
+for slot in model-a model-b; do
   kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
-    deployment/fma-requester-${model} -n ${NAMESPACE} --timeout=240s
+    deployment/fma-requester-${slot} -n ${NAMESPACE} --timeout=240s
 done
 
 kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
@@ -307,7 +320,7 @@ kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
 <!-- guide:deploy.keda end -->
 
 > [!NOTE]
-> Thanos Querier answers for every namespace, and each query matches on `inference_pool` alone. A second copy of this guide in another namespace on the same cluster creates pools with the same names, so its queues add to these triggers. Run one copy per cluster at a time, or add a `namespace` label to the queries in `keda/models/<model>/kustomization.yaml`.
+> Thanos Querier answers for every namespace, and each query matches on `inference_pool` alone. A second copy of this guide in another namespace on the same cluster creates pools with the same names, so its queues add to these triggers. Run one copy per cluster at a time, or add a `namespace` label to the queries in `keda/models/<slot>/kustomization.yaml`.
 
 ## Verification
 
@@ -331,7 +344,7 @@ kubectl run curl-test --rm -i --restart=Never \
   --namespace="${NAMESPACE}" \
   --pod-running-timeout=180s \
   --env="GATEWAY_HOST=${GATEWAY_HOST}" \
-  --env="MODELS=${MODEL_8B} ${MODEL_14B}" \
+  --env="MODELS=${MODEL_A} ${MODEL_B}" \
   -- /bin/sh -c '
     set -e
     for model in ${MODELS}; do
@@ -383,7 +396,7 @@ helm uninstall ${FMA_CHART_INSTANCE_NAME} -n ${NAMESPACE}
 
 kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing --ignore-not-found=true
 
-helm uninstall fma-keda-qwen3-8b fma-keda-qwen3-14b -n ${NAMESPACE}
+helm uninstall fma-keda-model-a fma-keda-model-b -n ${NAMESPACE}
 
 helm uninstall ipp -n ${NAMESPACE}
 

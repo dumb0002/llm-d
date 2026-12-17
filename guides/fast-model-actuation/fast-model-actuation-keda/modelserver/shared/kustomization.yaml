@@ -27,8 +27,10 @@ patches:
       name: fma-launcher
     patch: |-
       # Level-1 sleep moves a sleeping instance's weights into the launcher's
-      # main memory, so the limit must hold both models at once: about 16 GB
-      # for Qwen3-8B plus 30 GB for Qwen3-14B in bf16, plus process overhead.
+      # main memory, so the limit must hold both models at once. 96Gi fits the
+      # default models (about 16 GB for Qwen/Qwen3-8B plus 30 GB for
+      # Qwen/Qwen3-14B in bf16, plus process overhead); raise it for larger
+      # MODEL_A / MODEL_B.
       - op: replace
         path: /spec/podTemplate/spec/containers/0/resources
         value:

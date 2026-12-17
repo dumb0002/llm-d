@@ -1,8 +1,0 @@
-## Qwen/Qwen3-14B pool. Layer on top of: router/common.values.yaml.
-## The label matches the fma-requester-qwen3-14b Pod template
-## (modelserver/models/qwen3-14b).
-
-router:
-  modelServers:
-    matchLabels:
-      llm-d.ai/model: "qwen3-14b"

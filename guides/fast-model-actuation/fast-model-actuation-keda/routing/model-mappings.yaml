@@ -7,17 +7,17 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: qwen3-8b-model-mapping
+  name: model-a-model-mapping
   labels:
     inference.llm-d.ai/ipp-managed: "true"
 data:
-  baseModel: "Qwen/Qwen3-8B"
+  baseModel: "${MODEL_A}"
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: qwen3-14b-model-mapping
+  name: model-b-model-mapping
   labels:
     inference.llm-d.ai/ipp-managed: "true"
 data:
-  baseModel: "Qwen/Qwen3-14B"
+  baseModel: "${MODEL_B}"

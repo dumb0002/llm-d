@@ -15,12 +15,14 @@ env:
     # from and the image tag the chart deploys.
     IPP_VERSION: { default: "v1.0.0" }
 
-    # The two models, as clients name them in the request body. Each also
-    # appears in modelserver/models/<model>, router/<model>.values.yaml,
-    # keda/models/<model> and routing/; these variables drive only the
-    # verification requests.
-    MODEL_8B:  Qwen/Qwen3-8B
-    MODEL_14B: Qwen/Qwen3-14B
+    # The Hugging Face models served in the two model slots, model-a and
+    # model-b. Each is the vLLM --model and the name clients put in the
+    # request body's `model` field. envsubst renders them into modelserver/
+    # and routing/ at apply time; Kubernetes object names use the fixed slot
+    # names. Both models must fit on one GPU at --gpu-memory-utilization 0.8
+    # and, asleep, in the launcher's memory limit (modelserver/shared).
+    MODEL_A: { default: "Qwen/Qwen3-8B" }
+    MODEL_B: { default: "Qwen/Qwen3-14B" }
 
     # VERIFICATION
     CURL_TEST_IMAGE: { default: "cfmanteiga/alpine-bash-curl-jq:latest" }
@@ -122,25 +124,28 @@ deploy:
 
         kubectl rollout status deployment/payload-processor -n ${NAMESPACE} --timeout=180s
 
-  # One router release per model: an EPP with flow control enabled and an
-  # InferencePool named fma-keda-<model> that selects that model's requester
+  # One router release per model slot: an EPP with flow control enabled and an
+  # InferencePool named fma-keda-<slot> that selects that slot's requester
   # pods. The chart's own HTTPRoute stays off (httpRoute.create defaults to
   # false); the `routing` step adds header-matched routes instead.
   routers:
     - run: |
-        for model in qwen3-8b qwen3-14b; do
-          helm install fma-keda-${model} \
+        for slot in model-a model-b; do
+          helm install fma-keda-${slot} \
             ${ROUTER_GATEWAY_CHART} \
             -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml \
             -f ${REPO_ROOT}/guides/recipes/router/features/monitoring.values.yaml \
             -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/common.values.yaml \
-            -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${model}.values.yaml \
+            -f ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/router/${slot}.values.yaml \
             --set provider.name=istio \
             -n ${NAMESPACE} --version ${ROUTER_CHART_VERSION}
         done
 
   routing:
-    - run: kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
+    - run: |
+        kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing \
+          | envsubst '${MODEL_A} ${MODEL_B}' \
+          | kubectl apply -n ${NAMESPACE} -f -
 
   # Deploys the FMA custom resources (one LauncherConfig and
   # LauncherPopulationPolicy, one InferenceServerConfig per model) AND one
@@ -148,13 +153,15 @@ deploy:
   # KEDA scales on is not emitted until the EPP has a ready backend, so starting
   # at 0 leaves KEDA nothing to read. The keda step scales these to 0 instead.
   # The rollout waits allow for a first pull of the launcher image (about 9 GB)
-  # and a first download of each model (about 16 GB and 30 GB).
+  # and a first download of each model (about 16 GB and 30 GB for the defaults).
   modelserver:
     - run: |
-        kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver
+        kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
+          | envsubst '${MODEL_A} ${MODEL_B}' \
+          | kubectl apply -n ${NAMESPACE} -f -
 
-        kubectl rollout status deployment/fma-requester-qwen3-8b -n ${NAMESPACE} --timeout=1800s
-        kubectl rollout status deployment/fma-requester-qwen3-14b -n ${NAMESPACE} --timeout=1800s
+        kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
+        kubectl rollout status deployment/fma-requester-model-b -n ${NAMESPACE} --timeout=1800s
 
   # KEDA scale-from-zero autoscaling of both requester Deployments: one
   # ScaledObject per model, plus their shared TriggerAuthentication and
@@ -164,17 +171,17 @@ deploy:
     - run: |
         kubectl apply -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda
 
-        for model in qwen3-8b qwen3-14b; do
+        for slot in model-a model-b; do
           kubectl wait --for=condition=Ready --timeout=120s \
-            scaledobject/${GUIDE_NAME}-${model} -n ${NAMESPACE}
+            scaledobject/${GUIDE_NAME}-${slot} -n ${NAMESPACE}
         done
     # Reaching 0 is what proves the metric pipeline works -- Ready only means KEDA
     # accepted the trigger. Budget covers cooldownPeriod + the HPA's scaleDown
     # stabilization window (30s each) plus polling slack.
     - run: |
-        for model in qwen3-8b qwen3-14b; do
+        for slot in model-a model-b; do
           kubectl wait --for=jsonpath='{.spec.replicas}'=0 \
-            deployment/fma-requester-${model} -n ${NAMESPACE} --timeout=240s
+            deployment/fma-requester-${slot} -n ${NAMESPACE} --timeout=240s
         done
 
         kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
@@ -201,7 +208,7 @@ verify:
             --namespace="${NAMESPACE}" \
             --pod-running-timeout=180s \
             --env="GATEWAY_HOST=${GATEWAY_HOST}" \
-            --env="MODELS=${MODEL_8B} ${MODEL_14B}" \
+            --env="MODELS=${MODEL_A} ${MODEL_B}" \
             -- /bin/sh -c '
               set -e
               for model in ${MODELS}; do
@@ -236,7 +243,7 @@ cleanup:
   # layer, the routers, IPP, the Gateway and the RBAC.
   - run: helm uninstall ${FMA_CHART_INSTANCE_NAME} -n ${NAMESPACE}
   - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing --ignore-not-found=true
-  - run: helm uninstall fma-keda-qwen3-8b fma-keda-qwen3-14b -n ${NAMESPACE}
+  - run: helm uninstall fma-keda-model-a fma-keda-model-b -n ${NAMESPACE}
   - run: helm uninstall ipp -n ${NAMESPACE}
   - run: kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/recipes/gateway/istio --ignore-not-found=true
   # Namespaced RBAC for this guide (Role + ServiceAccount from rbac/role.yaml,

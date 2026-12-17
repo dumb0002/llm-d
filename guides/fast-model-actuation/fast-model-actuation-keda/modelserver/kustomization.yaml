@@ -5,8 +5,12 @@ kind: Kustomization
 #   - shared/: one LauncherConfig and one LauncherPopulationPolicy. Both models'
 #     InferenceServerConfigs name this LauncherConfig, so one launcher pod can
 #     hold a vLLM instance of each model (maxInstances: 2) and swap between them.
-#   - models/<model>/: that model's InferenceServerConfig and requester Deployment.
+#   - models/model-a/, models/model-b/: one model slot each, holding that
+#     model's InferenceServerConfig and requester Deployment. The slot names are
+#     fixed; the Hugging Face model each slot serves is ${MODEL_A} / ${MODEL_B},
+#     filled in by envsubst at apply time, so the output of
+#     `kubectl kustomize` must be piped through envsubst before it is applied.
 resources:
   - shared
-  - models/qwen3-8b
-  - models/qwen3-14b
+  - models/model-a
+  - models/model-b

@@ -3,7 +3,9 @@ kind: Kustomization
 
 # Request routing for both models, applied with `kubectl apply -n ${NAMESPACE} -k`:
 # the IPP base-model registrations and the HTTPRoutes that match the header
-# IPP sets from them.
+# IPP sets from them. Both name the models as ${MODEL_A} / ${MODEL_B}, filled
+# in by envsubst at apply time, so the output of `kubectl kustomize` must be
+# piped through envsubst before it is applied.
 resources:
   - model-mappings.yaml
   - httproutes.yaml

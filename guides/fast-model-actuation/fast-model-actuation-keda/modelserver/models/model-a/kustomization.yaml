@@ -1,13 +1,13 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# Qwen/Qwen3-8B: its InferenceServerConfig (fma-isc-qwen3-8b) and the base
-# guide's requester Deployment, which nameSuffix names fma-requester-qwen3-8b.
+# Model A (${MODEL_A}): its InferenceServerConfig (fma-isc-model-a) and the base
+# guide's requester Deployment, which nameSuffix names fma-requester-model-a.
 resources:
   - inferenceserverconfig.yaml
   - ../../../../requester
 
-nameSuffix: -qwen3-8b
+nameSuffix: -model-a
 
 patches:
   # Start at 1 replica, the ScaledObject floor at standup -- NOT 0. The EPP emits
@@ -16,8 +16,8 @@ patches:
   # Prometheus scaler reads as 0 rather than an error (ignoreNullValues defaults to
   # true), so the pool has no way to leave zero. KEDA scales this to 0 once idle.
   #
-  # llm-d.ai/model is the label the qwen3-8b InferencePool selects
-  # (router/qwen3-8b.values.yaml). It is also in the selector, so the two
+  # llm-d.ai/model is the label the model-a InferencePool selects
+  # (router/model-a.values.yaml). It is also in the selector, so the two
   # requester Deployments, which share app: fma-requester, own disjoint Pods.
   - target:
       kind: Deployment
@@ -34,11 +34,11 @@ patches:
         selector:
           matchLabels:
             app: fma-requester
-            llm-d.ai/model: qwen3-8b
+            llm-d.ai/model: model-a
         template:
           metadata:
             labels:
               llm-d.ai/guide: fast-model-actuation-keda
-              llm-d.ai/model: qwen3-8b
+              llm-d.ai/model: model-a
             annotations:
-              dual-pods.llm-d.ai/inference-server-config: fma-isc-qwen3-8b
+              dual-pods.llm-d.ai/inference-server-config: fma-isc-model-a

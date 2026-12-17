@@ -1,0 +1,8 @@
+## Model A (${MODEL_A}) pool. Layer on top of: router/common.values.yaml.
+## The label matches the fma-requester-model-a Pod template
+## (modelserver/models/model-a).
+
+router:
+  modelServers:
+    matchLabels:
+      llm-d.ai/model: "model-a"
