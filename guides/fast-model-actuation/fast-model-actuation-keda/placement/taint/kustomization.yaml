@@ -1,0 +1,9 @@
+# modelserver/ with the launchers and requesters pinned to the GPU nodes that
+# carry one taint, and tolerating it (PLACEMENT=taint).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../modelserver
+components:
+  - ../components/node-pinning
+  - ../components/toleration

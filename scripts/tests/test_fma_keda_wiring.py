@@ -43,7 +43,7 @@ DEFAULT_MODELS = {
 
 def _render(overlay: str, models: dict[str, str] = DEFAULT_MODELS) -> list[dict]:
     """Render an overlay as the guide applies it: kustomize, then envsubst of
-    MODEL_A and MODEL_B only."""
+    the given variables (by default MODEL_A and MODEL_B)."""
     path = GUIDE_DIR / overlay
     if kubectl := shutil.which("kubectl"):
         cmd = [kubectl, "kustomize", str(path)]
@@ -269,3 +269,100 @@ def test_cleanup_drains_pods_before_removing_the_controllers(tmp_path):
     ]
     positions = [calls.index(x) for x in order]
     assert positions == sorted(positions)
+
+
+PLACEMENT_VARS = DEFAULT_MODELS | {
+    "PLACEMENT_NODES_JSON": '["node-1","node-2"]',
+    "PLACEMENT_TAINT_KEY": "nvidia.com/gpu",
+    "PLACEMENT_TAINT_VALUE": "reserved",
+}
+HOSTNAME_MATCH = {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1", "node-2"]}
+TOLERATION = {"key": "nvidia.com/gpu", "operator": "Equal", "value": "reserved"}
+
+
+@pytest.mark.parametrize("overlay", ["placement/nodes", "placement/taint"])
+def test_placement_pins_launchers_and_requesters_to_the_listed_nodes(overlay):
+    docs = _render(overlay, PLACEMENT_VARS)
+    (lpp,) = _named(docs, "LauncherPopulationPolicy").values()
+    selector = lpp["spec"]["enhancedNodeSelector"]["labelSelector"]
+    assert selector["matchLabels"] == {"nvidia.com/gpu.present": "true"}
+    assert selector["matchExpressions"] == [HOSTNAME_MATCH]
+    requesters = _named(docs, "Deployment")
+    assert sorted(requesters) == sorted(f"fma-requester-{m}" for m in MODELS)
+    for dep in requesters.values():
+        affinity = dep["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
+        (term,) = affinity["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        assert term["matchExpressions"] == [HOSTNAME_MATCH]
+    # Placement changes only where the pods run.
+    base = _render("modelserver")
+    assert sorted((x["kind"], x["metadata"]["name"]) for x in docs) == sorted(
+        (x["kind"], x["metadata"]["name"]) for x in base
+    )
+
+
+@pytest.mark.parametrize("overlay, tolerated", [("placement/nodes", False), ("placement/taint", True)])
+def test_only_taint_placement_tolerates_the_taint(overlay, tolerated):
+    docs = _render(overlay, PLACEMENT_VARS)
+    expected = [TOLERATION] if tolerated else None
+    (launcher,) = _named(docs, "LauncherConfig").values()
+    assert launcher["spec"]["podTemplate"]["spec"].get("tolerations") == expected
+    for dep in _named(docs, "Deployment").values():
+        assert dep["spec"]["template"]["spec"].get("tolerations") == expected
+
+
+def _run_modelserver_step(tmp_path: Path, variables: dict[str, str], nodes: str) -> subprocess.CompletedProcess:
+    """Run the emitted modelserver step with kubectl stubbed: `get nodes`
+    prints ``nodes``, `kustomize` runs for real, `apply` saves its input."""
+    kubectl = shutil.which("kubectl")
+    if not kubectl:
+        pytest.skip("kubectl is required to render the placement overlays")
+    if not shutil.which("envsubst"):
+        pytest.skip("envsubst is required to render the placement overlays")
+    script = guide.emit_script(
+        DATA, ["env", "deploy.modelserver"], {"REPO_ROOT": str(REPO_ROOT), **variables},
+        contexts={"ci"},
+    )
+    stubs = (
+        f'kubectl() {{ case "$1" in\n'
+        f'  kustomize) "{kubectl}" "$@";;\n'
+        f'  apply) cat > "{tmp_path}/applied.yaml";;\n'
+        f'  get) [ "$2" != nodes ] || printf "{nodes}";;\n'
+        f'esac; }}\n'
+    )
+    return subprocess.run(["bash", "-c", stubs + script], capture_output=True, text=True, timeout=60)
+
+
+def test_nodes_placement_applies_the_listed_nodes(tmp_path):
+    result = _run_modelserver_step(
+        tmp_path, {"PLACEMENT": "nodes", "PLACEMENT_NODES": "node-1, node-2"}, "",
+    )
+    assert result.returncode == 0, result.stderr
+    docs = [x for x in yaml.safe_load_all((tmp_path / "applied.yaml").read_text()) if x]
+    (lpp,) = _named(docs, "LauncherPopulationPolicy").values()
+    assert lpp["spec"]["enhancedNodeSelector"]["labelSelector"]["matchExpressions"] == [HOSTNAME_MATCH]
+
+
+def test_taint_placement_applies_the_tainted_nodes_and_toleration(tmp_path):
+    result = _run_modelserver_step(
+        tmp_path,
+        {"PLACEMENT": "taint", "PLACEMENT_TAINT_KEY": "nvidia.com/gpu", "PLACEMENT_TAINT_VALUE": "reserved"},
+        "node-1\\nnode-2\\n",
+    )
+    assert result.returncode == 0, result.stderr
+    docs = [x for x in yaml.safe_load_all((tmp_path / "applied.yaml").read_text()) if x]
+    (lpp,) = _named(docs, "LauncherPopulationPolicy").values()
+    assert lpp["spec"]["enhancedNodeSelector"]["labelSelector"]["matchExpressions"] == [HOSTNAME_MATCH]
+    (launcher,) = _named(docs, "LauncherConfig").values()
+    assert launcher["spec"]["podTemplate"]["spec"]["tolerations"] == [TOLERATION]
+
+
+@pytest.mark.parametrize("variables, nodes, message", [
+    ({"PLACEMENT": "nodes"}, "", "PLACEMENT=nodes needs PLACEMENT_NODES"),
+    ({"PLACEMENT": "taint"}, "", "PLACEMENT=taint needs PLACEMENT_TAINT_KEY"),
+    ({"PLACEMENT": "taint", "PLACEMENT_TAINT_KEY": "x"}, "", "no GPU node is tainted x="),
+])
+def test_placement_without_nodes_fails_before_applying(tmp_path, variables, nodes, message):
+    result = _run_modelserver_step(tmp_path, variables, nodes)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not (tmp_path / "applied.yaml").exists()

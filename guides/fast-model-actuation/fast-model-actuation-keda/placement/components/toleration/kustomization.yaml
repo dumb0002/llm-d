@@ -1,0 +1,31 @@
+# Lets the launchers and both requester Deployments run on nodes tainted
+# ${PLACEMENT_TAINT_KEY}=${PLACEMENT_TAINT_VALUE}, with any effect. envsubst
+# fills both in at apply time (guide.yaml). A toleration only permits a node;
+# node-pinning chooses the nodes.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - target:
+      group: fma.llm-d.ai
+      version: v1alpha1
+      kind: LauncherConfig
+      name: fma-launcher
+    patch: |-
+      - op: add
+        path: /spec/podTemplate/spec/tolerations
+        value:
+          - key: "${PLACEMENT_TAINT_KEY}"
+            operator: Equal
+            value: "${PLACEMENT_TAINT_VALUE}"
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/tolerations
+        value:
+          - key: "${PLACEMENT_TAINT_KEY}"
+            operator: Equal
+            value: "${PLACEMENT_TAINT_VALUE}"

@@ -32,7 +32,7 @@ requester pod -> launcher pod (vLLM: MODEL_B awake, MODEL_A asleep)
 | Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
 | Requester replicas       | Per model: 1 at deploy, 0 once idle (KEDA floor) … 2 (KEDA ceiling) |
 | Scale-to-zero delay      | `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
-| Launcher count           | 1 (per matching GPU node), up to 2 vLLM instances each       |
+| Launcher count           | 1 per node chosen by `PLACEMENT` (default: every GPU node), up to 2 vLLM instances each |
 | GPUs per requester pod   | 1                                                            |
 | Scale metric             | `llm_d_epp_flow_control_queue_size` per pool (threshold `1`, activation `0`) |
 | Autoscaler               | One KEDA `ScaledObject` → HPA per requester Deployment (scale-from-zero) |
@@ -62,7 +62,7 @@ git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANC
 <!-- llm-d-cicd:skip end -->
 <!-- guide:prerequisites.clone end -->
 
-- Set the guide specific environment variables. To serve other models, set `MODEL_A` and `MODEL_B` to their Hugging Face IDs; see [Choosing the models](#choosing-the-models).
+- Set the guide specific environment variables. To serve other models, set `MODEL_A` and `MODEL_B` to their Hugging Face IDs; see [Choosing the models](#choosing-the-models). To choose the nodes the model servers run on, set `PLACEMENT`; see [Placing the model servers](#placing-the-model-servers).
 
 <!-- guide:env.static start -->
 ```bash
@@ -74,6 +74,10 @@ export FMA_CHART_INSTANCE_NAME=fma
 export IPP_VERSION=v1.0.0
 export MODEL_A=Qwen/Qwen3-8B
 export MODEL_B=Qwen/Qwen3-14B
+export PLACEMENT=gpu-nodes # options: gpu-nodes, nodes, taint
+export PLACEMENT_NODES=
+export PLACEMENT_TAINT_KEY=
+export PLACEMENT_TAINT_VALUE=
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
 ```
 <!-- guide:env.static end -->
@@ -124,6 +128,37 @@ The two models must fit together on the hardware:
 
 - **GPU memory** — Each `InferenceServerConfig` runs vLLM with `--gpu-memory-utilization 0.8`, and a sleeping instance of the other model shares that GPU.
 - **Launcher memory** — A sleeping instance's weights move into the launcher's main memory, and the launcher's 96 GiB limit ([`modelserver/shared`](./modelserver/shared/kustomization.yaml)) must hold both models' weights at once.
+
+### Placing the model servers
+
+`PLACEMENT` chooses the nodes the launcher pods and both requester Deployments run on. The dual-pods controller binds each requester to a launcher on the requester's own node, so a requester and its vLLM instance always share a node.
+
+| `PLACEMENT`           | Launchers                                         | Requesters                                   | Also set |
+| --------------------- | ------------------------------------------------- | -------------------------------------------- | -------- |
+| `gpu-nodes` (default) | One on every node labelled `nvidia.com/gpu.present=true` | Any node with a free GPU              | — |
+| `nodes`               | One on each listed node                           | Only the listed nodes                        | `PLACEMENT_NODES` |
+| `taint`               | One on each GPU node with the taint, tolerating it | Only those nodes, tolerating the taint      | `PLACEMENT_TAINT_KEY`, `PLACEMENT_TAINT_VALUE` |
+
+A pod cannot select nodes by taint, so with `PLACEMENT=taint` the `modelserver` step looks up the GPU nodes tainted `PLACEMENT_TAINT_KEY=PLACEMENT_TAINT_VALUE`, with any effect, and pins to them by name. Both modes add a `kubernetes.io/hostname` match to the `LauncherPopulationPolicy` and to the requesters' node affinity ([`placement/`](./placement)). The chosen nodes need two free GPUs between them, one per requester at deploy time. The step fails if a listed node does not exist or no GPU node carries the taint.
+
+For example, to run on two named nodes:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export PLACEMENT=nodes
+export PLACEMENT_NODES="gpu-node-1,gpu-node-2"
+```
+<!-- llm-d-cicd:skip end -->
+
+Or on the GPU nodes tainted `nvidia.com/gpu=reserved`:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export PLACEMENT=taint
+export PLACEMENT_TAINT_KEY=nvidia.com/gpu
+export PLACEMENT_TAINT_VALUE=reserved
+```
+<!-- llm-d-cicd:skip end -->
 
 > [!NOTE]
 > **Fast Model Actuation** — This guide reuses the base [Fast Model Actuation guide](../README.md)'s `LauncherConfig`, `LauncherPopulationPolicy` and server-requesting `Deployment` as a kustomize base, adds one `InferenceServerConfig` per model, and stands up its own FMA controllers. You do not need to deploy the base guide separately.
@@ -272,7 +307,7 @@ kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
 
 ### 8. Deploy the Model Servers (Dual Pods)
 
-Apply the FMA custom resources and both requester Deployments in a single apply from [`modelserver/`](./modelserver/kustomization.yaml):
+Apply the FMA custom resources and both requester Deployments in a single apply from [`modelserver/`](./modelserver/kustomization.yaml), or from [`placement/nodes`](./placement/nodes/kustomization.yaml) or [`placement/taint`](./placement/taint/kustomization.yaml) when `PLACEMENT` selects nodes:
 
 - `shared/` — the base guide's `LauncherConfig` and `LauncherPopulationPolicy`. The `LauncherConfig` allows two vLLM instances per launcher, and its launcher memory limit holds both models' weights while they sleep.
 - `models/model-a/`, `models/model-b/` — the slot's `InferenceServerConfig` (`fma-isc-<slot>`, running `${MODEL_A}` or `${MODEL_B}`, with `--gpu-memory-utilization 0.8` so a sleeping instance of the other model fits on the same GPU) and its requester Deployment (`fma-requester-<slot>`, labelled `llm-d.ai/model: <slot>`).
@@ -281,8 +316,32 @@ This creates 1 [server-requesting pod](../README.md#overview) per model, each re
 
 <!-- guide:deploy.modelserver start -->
 ```bash
+# only when PLACEMENT=gpu-nodes:
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
   | envsubst '${MODEL_A} ${MODEL_B}' \
+  | kubectl apply -n ${NAMESPACE} -f -
+
+# only when PLACEMENT=nodes:
+[ -n "${PLACEMENT_NODES//[, ]/}" ] \
+  || { echo "PLACEMENT=nodes needs PLACEMENT_NODES" >&2; exit 1; }
+kubectl get node ${PLACEMENT_NODES//,/ } -o name
+export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
+
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
+  | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON}' \
+  | kubectl apply -n ${NAMESPACE} -f -
+
+# only when PLACEMENT=taint:
+[ -n "${PLACEMENT_TAINT_KEY}" ] \
+  || { echo "PLACEMENT=taint needs PLACEMENT_TAINT_KEY" >&2; exit 1; }
+TAINTED_NODES=$(kubectl get nodes -l nvidia.com/gpu.present=true -o go-template='{{range .items}}{{$n := .metadata.name}}{{range .spec.taints}}{{if and (eq .key "'"${PLACEMENT_TAINT_KEY}"'") (eq (or .value "") "'"${PLACEMENT_TAINT_VALUE}"'")}}{{$n}}{{"\n"}}{{end}}{{end}}{{end}}' | sort -u)
+[ -n "${TAINTED_NODES}" ] \
+  || { echo "no GPU node is tainted ${PLACEMENT_TAINT_KEY}=${PLACEMENT_TAINT_VALUE}" >&2; exit 1; }
+echo "${TAINTED_NODES}"
+export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
+
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
+  | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s

@@ -24,6 +24,21 @@ env:
     MODEL_A: { default: "Qwen/Qwen3-8B" }
     MODEL_B: { default: "Qwen/Qwen3-14B" }
 
+    # Where the launcher and requester pods run.
+    # `gpu-nodes` = one launcher on every node labelled
+    #   nvidia.com/gpu.present=true; requesters go wherever a GPU is free.
+    # `nodes` = launchers and requesters only on the nodes in PLACEMENT_NODES.
+    # `taint` = launchers and requesters only on the GPU nodes tainted
+    #   PLACEMENT_TAINT_KEY=PLACEMENT_TAINT_VALUE (any effect), which they
+    #   tolerate.
+    PLACEMENT: { default: gpu-nodes, values: [gpu-nodes, nodes, taint] }
+    # Node names, separated by spaces or commas (PLACEMENT=nodes).
+    PLACEMENT_NODES: { default: "" }
+    # The taint to target and tolerate (PLACEMENT=taint). Leave the value empty
+    # for a taint that has none.
+    PLACEMENT_TAINT_KEY: { default: "" }
+    PLACEMENT_TAINT_VALUE: { default: "" }
+
     # VERIFICATION
     CURL_TEST_IMAGE: { default: "cfmanteiga/alpine-bash-curl-jq:latest" }
 
@@ -155,11 +170,40 @@ deploy:
   # The rollout waits allow for a first pull of the launcher image (about 9 GB)
   # and a first download of each model (about 16 GB and 30 GB for the defaults).
   modelserver:
-    - run: |
+    - when: {PLACEMENT: [gpu-nodes]}
+      run: |
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
           | envsubst '${MODEL_A} ${MODEL_B}' \
           | kubectl apply -n ${NAMESPACE} -f -
+    # placement/nodes adds a kubernetes.io/hostname match, from the JSON array
+    # PLACEMENT_NODES_JSON, to the LauncherPopulationPolicy and the requesters.
+    - when: {PLACEMENT: [nodes]}
+      run: |
+        [ -n "${PLACEMENT_NODES//[, ]/}" ] \
+          || { echo "PLACEMENT=nodes needs PLACEMENT_NODES" >&2; exit 1; }
+        kubectl get node ${PLACEMENT_NODES//,/ } -o name
+        export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
 
+        kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
+          | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON}' \
+          | kubectl apply -n ${NAMESPACE} -f -
+    # A pod cannot select nodes by taint, so the GPU nodes carrying the taint
+    # are looked up here and pinned by name; placement/taint also adds the
+    # toleration.
+    - when: {PLACEMENT: [taint]}
+      run: |
+        [ -n "${PLACEMENT_TAINT_KEY}" ] \
+          || { echo "PLACEMENT=taint needs PLACEMENT_TAINT_KEY" >&2; exit 1; }
+        TAINTED_NODES=$(kubectl get nodes -l nvidia.com/gpu.present=true -o go-template='{{range .items}}{{$n := .metadata.name}}{{range .spec.taints}}{{if and (eq .key "'"${PLACEMENT_TAINT_KEY}"'") (eq (or .value "") "'"${PLACEMENT_TAINT_VALUE}"'")}}{{$n}}{{"\n"}}{{end}}{{end}}{{end}}' | sort -u)
+        [ -n "${TAINTED_NODES}" ] \
+          || { echo "no GPU node is tainted ${PLACEMENT_TAINT_KEY}=${PLACEMENT_TAINT_VALUE}" >&2; exit 1; }
+        echo "${TAINTED_NODES}"
+        export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
+
+        kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
+          | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
+          | kubectl apply -n ${NAMESPACE} -f -
+    - run: |
         kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
         kubectl rollout status deployment/fma-requester-model-b -n ${NAMESPACE} --timeout=1800s
 

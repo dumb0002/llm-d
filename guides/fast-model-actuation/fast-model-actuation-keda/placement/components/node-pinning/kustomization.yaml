@@ -1,0 +1,40 @@
+# Pins the launchers and both requester Deployments to the nodes named in
+# ${PLACEMENT_NODES_JSON}, a JSON array of node names such as
+# ["node-1","node-2"]. envsubst fills it in at apply time (guide.yaml).
+#
+# The LauncherPopulationPolicy keeps its GPU-node label and adds a hostname
+# match, so launchers start only on the listed nodes. The requesters get the
+# same hostname match as required node affinity; the dual-pods controller binds
+# each requester to a launcher on the requester's own node, so both halves of a
+# pair land on a listed node.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - target:
+      group: fma.llm-d.ai
+      version: v1alpha1
+      kind: LauncherPopulationPolicy
+      name: fma-lpp
+    patch: |-
+      - op: add
+        path: /spec/enhancedNodeSelector/labelSelector/matchExpressions
+        value:
+          - key: kubernetes.io/hostname
+            operator: In
+            values: ${PLACEMENT_NODES_JSON}
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: kubernetes.io/hostname
+                      operator: In
+                      values: ${PLACEMENT_NODES_JSON}
