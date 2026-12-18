@@ -28,18 +28,24 @@ load() {
   done
 }
 
-# Start with no model-b instance, so each of its phase-2 starts is warm: wait
-# for model-b to scale to zero, then delete the launcher holding its sleeping
-# instance (the populator replaces it empty).
-kubectl wait --for=jsonpath='{.spec.replicas}'=0 deployment/fma-requester-model-b \
-  -n "${NAMESPACE}" --timeout=300s
-kubectl get pods -n "${NAMESPACE}" -l dual-pods.llm-d.ai/sleeping=true \
-  -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.dual-pods\.llm-d\.ai/vllm-config}{"\n"}{end}' \
-  | awk '/"isc-name":"fma-isc-model-b"/ {print $1}' > /tmp/fma-demo-launchers
-if [ -s /tmp/fma-demo-launchers ]; then
-  xargs kubectl delete pod -n "${NAMESPACE}" < /tmp/fma-demo-launchers
-else
-  echo "no sleeping model-b launcher found; a phase-2 start may be hot" >&2
+# Start from empty launchers, so every phase-2 start of model-b is warm: wait
+# for both models to scale to zero, then replace the launchers (the populator
+# recreates them without instances). A sleeping launcher does not say which
+# model it holds, so all of them are replaced.
+for slot in model-a model-b; do
+  kubectl wait --for=jsonpath='{.spec.replicas}'=0 deployment/fma-requester-${slot} \
+    -n "${NAMESPACE}" --timeout=300s
+done
+LAUNCHERS=app.kubernetes.io/component=launcher
+count=$(kubectl get pods -n "${NAMESPACE}" -l "${LAUNCHERS}" -o name | wc -l)
+if ((count > 0)); then
+  echo "== replacing ${count} launchers"
+  kubectl delete pods -n "${NAMESPACE}" -l "${LAUNCHERS}" --wait=true
+  until (($(kubectl get pods -n "${NAMESPACE}" -l "${LAUNCHERS}" \
+      -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+      | grep -c True) >= count)); do
+    sleep 5
+  done
 fi
 
 prev_a=0 prev_b=0

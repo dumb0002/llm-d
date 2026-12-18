@@ -522,7 +522,7 @@ kubectl delete job,configmap -l app=inference-perf -n ${NAMESPACE}
 | 2 | `A  A  aB aB aB aB aB` | Warm start: model B starts in launchers holding a sleeping A |
 | 3 | `A  A  Ab Ab Ab aB aB` | Hot start: model A wakes on the GPUs model B freed |
 
-Each phase runs one inference-perf Job of `KEDA_RUNNING_TARGET` concurrent requests per replica wanted, so KEDA scales each model to that count. Models that shrink go first, then the script waits `SETTLE_SECONDS` before the others grow. Before phase 1 it deletes the launcher holding model B's sleeping instance, so every phase-2 start of B is warm.
+Each phase runs one inference-perf Job of `KEDA_RUNNING_TARGET` concurrent requests per replica wanted, so KEDA scales each model to that count. Models that shrink go first, then the script waits `SETTLE_SECONDS` before the others grow. Before phase 1 it waits for both models to scale to zero and replaces the launchers, so they start empty and every phase-2 start of B is warm.
 
 Deploy with the GPUs of one node and these settings:
 

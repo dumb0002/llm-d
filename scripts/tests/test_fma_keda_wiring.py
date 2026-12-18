@@ -567,8 +567,12 @@ def _run_phases(tmp_path: Path, env: dict[str, str]) -> tuple[subprocess.Complet
     (stub / "kubectl").write_text(f"""#!/usr/bin/env bash
 case "$1" in
   apply) awk '/^kind: Job/ {{j=1}} j && /^  name:/ {{print "apply " $2; exit}}' >> {log} ;;
-  delete) [ "$2" = pod ] && echo "delete-pod ${{@: -1}}" >> {log} || echo "delete $3" >> {log} ;;
-  get) echo 'launcher-b {{"options":"x","annotations":{{"isc-name":"fma-isc-model-b"}}}}' ;;
+  delete) [ "$2" = pods ] && echo "delete-launchers" >> {log} || echo "delete $3" >> {log} ;;
+  get) case "$*" in
+         *"-o name"*) printf 'pod/launcher-1\\npod/launcher-2\\n' ;;
+         *jsonpath*) printf 'True\\nTrue\\n' ;;
+       esac ;;
+  wait) echo "wait $3" >> {log} ;;
 esac
 """)
     (stub / "sleep").write_text("#!/bin/sh\n")
@@ -588,12 +592,16 @@ esac
 def test_demo_phases_run_one_job_per_wanted_replica(tmp_path):
     result, log = _run_phases(tmp_path, {})
     assert result.returncode == 0, result.stderr
-    assert "delete-pod launcher-b" in log
+    # Both models reach zero, then the launchers are replaced, before any load.
+    first_apply = next(i for i, x in enumerate(log) if x.startswith("apply "))
+    assert log.index("delete-launchers") < first_apply
+    waits = [x for x in log[:log.index("delete-launchers")] if x.startswith("wait ")]
+    assert waits == [f"wait deployment/fma-requester-{m}" for m in MODELS]
     # Replay the log: live Jobs per model at the end of each phase.
     live: set[str] = set()
     per_phase = []
     for line in log + ["== end"]:
-        if line.startswith("=="):
+        if line.startswith(("== phase", "== done", "== end")):
             per_phase.append({m: sum(j.startswith(f"inference-perf-{m}-") for j in live) for m in MODELS})
         elif line.startswith("apply "):
             live.add(line.split()[1])

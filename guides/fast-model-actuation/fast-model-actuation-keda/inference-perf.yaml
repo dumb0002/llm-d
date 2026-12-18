@@ -49,7 +49,7 @@ metadata:
   labels:
     app: inference-perf
 spec:
-  backoffLimit: 0
+  backoffLimit: 3
   template:
     metadata:
       labels:
