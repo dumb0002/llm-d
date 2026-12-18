@@ -7,7 +7,7 @@ This guide combines [Fast Model Actuation (FMA)](../README.md) with **scale-from
 Each model has its own `InferencePool` and Endpoint Picker (EPP), since a pool serves one base model, and its own KEDA `ScaledObject`. Each `ScaledObject` scales that model's FMA `server-requesting` Deployment on its EPP's flow-control metrics, all the way down to **zero** when the model is idle and back up on the first queued request. Each requesting pod reserves a GPU and drives the FMA controllers to bring a vLLM instance online via a **hot or warm start**; scaling to zero releases the GPU and puts the vLLM to sleep.
 (See the [FMA guide](../README.md#actuation-paths) for what hot and warm start mean.)
 
-Both models share one FMA `LauncherConfig`, so one launcher pod can hold a vLLM instance of each model, one awake and one asleep, and wake whichever model the next request asks for.
+Both models share one FMA `LauncherConfig`, and each node runs two launcher pods, one per model, so a model's vLLM instance stays asleep on its node while the other model is served, and wakes when the next request asks for it.
 
 ```text
 client  {"model": "<MODEL_B>", ...}
@@ -32,7 +32,7 @@ requester pod -> launcher pod (vLLM: MODEL_B awake, MODEL_A asleep)
 | Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
 | Requester replicas       | Per model: 1 at deploy, 0 once idle (KEDA floor) … 2 (KEDA ceiling) |
 | Scale-to-zero delay      | `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
-| Launcher count           | 1 per node chosen by `PLACEMENT` (default: every GPU node), up to 2 vLLM instances each |
+| Launcher count           | 2 per node chosen by `PLACEMENT` (default: every GPU node), up to 2 vLLM instances each |
 | GPUs per requester pod   | 1                                                            |
 | Scale metric             | `llm_d_epp_flow_control_queue_size` per pool (threshold `1`, activation `0`) |
 | Autoscaler               | One KEDA `ScaledObject` → HPA per requester Deployment (scale-from-zero) |
@@ -49,7 +49,7 @@ This guide assumes an OpenShift cluster with NVIDIA GPU nodes and the following 
 
 - **EPP flow control enabled** — The `llm_d_epp_flow_control_queue_size` metric KEDA scales on requires the EPP flow control feature gate; it is also what makes an incoming request enqueue (rather than fail fast) when its pool has no ready backend yet, which is what lets this guide scale from zero. This guide's router values enable the `flowControl` gate for you (applied in [step 6](#6-deploy-one-llm-d-router-per-model)), so no extra action is needed. See [EPP Flow Control](../../../docs/architecture/router/flow-control.md) for details on flow control behavior.
 
-- **GPU and memory capacity** — Two GPUs for the two requester pods at deploy time, and node memory for a launcher that holds both models' weights while they sleep (its limit is 96 GiB; see [`modelserver/shared`](./modelserver/shared/kustomization.yaml)).
+- **GPU and memory capacity** — Two GPUs for the two requester pods at deploy time, and node memory for two launchers on each node the launchers run on. Each launcher requests 16 GiB and may grow to its 96 GiB limit while it holds sleeping weights (see [`modelserver/shared`](./modelserver/shared/kustomization.yaml)).
 
 - Checkout llm-d repo:
 
@@ -62,7 +62,7 @@ git clone https://github.com/llm-d/llm-d.git && cd llm-d && git checkout ${BRANC
 <!-- llm-d-cicd:skip end -->
 <!-- guide:prerequisites.clone end -->
 
-- Set the guide specific environment variables. To serve other models, set `MODEL_A` and `MODEL_B` to their Hugging Face IDs; see [Choosing the models](#choosing-the-models). To choose the nodes the model servers run on, set `PLACEMENT`; see [Placing the model servers](#placing-the-model-servers).
+- Set the guide specific environment variables. To serve other models, set `MODEL_A` and `MODEL_B` to their Hugging Face IDs; see [Choosing the models](#choosing-the-models). To choose the nodes the model servers run on, set `PLACEMENT`; see [Placing the model servers](#placing-the-model-servers). To keep downloaded models across launcher pods, set `MODEL_CACHE=pvc`; see [Caching the models](#caching-the-models).
 
 <!-- guide:env.static start -->
 ```bash
@@ -78,6 +78,11 @@ export PLACEMENT=gpu-nodes # options: gpu-nodes, nodes, taint
 export PLACEMENT_NODES=
 export PLACEMENT_TAINT_KEY=
 export PLACEMENT_TAINT_VALUE=
+export MODEL_CACHE=none # options: none, pvc
+export MODEL_CACHE_PVC=fma-model-cache
+export MODEL_CACHE_SIZE=100Gi
+export MODEL_CACHE_STORAGE_CLASS=
+export MODEL_CACHE_ACCESS_MODE=ReadWriteMany # options: ReadWriteMany, ReadWriteOnce
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
 ```
 <!-- guide:env.static end -->
@@ -135,9 +140,9 @@ The two models must fit together on the hardware:
 
 | `PLACEMENT`           | Launchers                                         | Requesters                                   | Also set |
 | --------------------- | ------------------------------------------------- | -------------------------------------------- | -------- |
-| `gpu-nodes` (default) | One on every node labelled `nvidia.com/gpu.present=true` | Any node with a free GPU              | — |
-| `nodes`               | One on each listed node                           | Only the listed nodes                        | `PLACEMENT_NODES` |
-| `taint`               | One on each GPU node with the taint, tolerating it | Only those nodes, tolerating the taint      | `PLACEMENT_TAINT_KEY`, `PLACEMENT_TAINT_VALUE` |
+| `gpu-nodes` (default) | Two on every node labelled `nvidia.com/gpu.present=true` | Any node with a free GPU              | — |
+| `nodes`               | Two on each listed node                           | Only the listed nodes                        | `PLACEMENT_NODES` |
+| `taint`               | Two on each GPU node with the taint, tolerating it | Only those nodes, tolerating the taint      | `PLACEMENT_TAINT_KEY`, `PLACEMENT_TAINT_VALUE` |
 
 A pod cannot select nodes by taint, so with `PLACEMENT=taint` the `modelserver` step looks up the GPU nodes tainted `PLACEMENT_TAINT_KEY=PLACEMENT_TAINT_VALUE`, with any effect, and pins to them by name. Both modes add a `kubernetes.io/hostname` match to the `LauncherPopulationPolicy` and to the requesters' node affinity ([`placement/`](./placement)). The chosen nodes need two free GPUs between them, one per requester at deploy time. The step fails if a listed node does not exist or no GPU node carries the taint.
 
@@ -157,6 +162,31 @@ Or on the GPU nodes tainted `nvidia.com/gpu=reserved`:
 export PLACEMENT=taint
 export PLACEMENT_TAINT_KEY=nvidia.com/gpu
 export PLACEMENT_TAINT_VALUE=reserved
+```
+<!-- llm-d-cicd:skip end -->
+
+### Caching the models
+
+Each launcher pod mounts a `model-cache` volume at `/model-cache`, holding the Hugging Face cache (`HF_HOME`) and vLLM's `torch.compile` cache (`VLLM_CACHE_ROOT`) for every vLLM instance it runs. `MODEL_CACHE` chooses the volume:
+
+| `MODEL_CACHE`    | Volume | A new launcher pod |
+| ---------------- | ------ | ------------------ |
+| `none` (default) | An `emptyDir` per launcher pod | Downloads and compiles each model again |
+| `pvc`            | The PersistentVolumeClaim `MODEL_CACHE_PVC` (default `fma-model-cache`), shared by every launcher | Reads the weights and compiled graphs another launcher already stored |
+
+With `pvc`, the `model_cache` step creates the claim from [`model-cache/pvc.yaml`](./model-cache/pvc.yaml): `MODEL_CACHE_SIZE` (default `100Gi`), `MODEL_CACHE_STORAGE_CLASS` (default: the cluster's default StorageClass) and `MODEL_CACHE_ACCESS_MODE` (default `ReadWriteMany`, which launchers on different nodes need; `ReadWriteOnce` works only when `PLACEMENT=nodes` names a single node). Cleanup leaves the claim in place, so the next deployment starts from the cached models.
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export MODEL_CACHE=pvc
+```
+<!-- llm-d-cicd:skip end -->
+
+To delete the cache:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+kubectl delete pvc ${MODEL_CACHE_PVC} -n ${NAMESPACE}
 ```
 <!-- llm-d-cicd:skip end -->
 
@@ -309,16 +339,40 @@ kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/routing
 
 Apply the FMA custom resources and both requester Deployments in a single apply from [`modelserver/`](./modelserver/kustomization.yaml), or from [`placement/nodes`](./placement/nodes/kustomization.yaml) or [`placement/taint`](./placement/taint/kustomization.yaml) when `PLACEMENT` selects nodes:
 
-- `shared/` — the base guide's `LauncherConfig` and `LauncherPopulationPolicy`. The `LauncherConfig` allows two vLLM instances per launcher, and its launcher memory limit holds both models' weights while they sleep.
+- `shared/` — the base guide's `LauncherConfig` and `LauncherPopulationPolicy`. The policy keeps two launchers on each node, the `LauncherConfig` allows two vLLM instances per launcher, and its launcher memory limit holds both models' weights while they sleep.
 - `models/model-a/`, `models/model-b/` — the slot's `InferenceServerConfig` (`fma-isc-<slot>`, running `${MODEL_A}` or `${MODEL_B}`, with `--gpu-memory-utilization 0.8` so a sleeping instance of the other model fits on the same GPU) and its requester Deployment (`fma-requester-<slot>`, labelled `llm-d.ai/model: <slot>`).
 
 This creates 1 [server-requesting pod](../README.md#overview) per model, each reserving a GPU, and the FMA controllers bind each to a [launcher pod](../README.md#overview) that runs the vLLM instance. KEDA takes over the replica counts in [step 9](#9-enable-scale-from-zero-autoscaling-keda).
+
+First set up the launchers' [model cache](#caching-the-models) volume:
+
+<!-- guide:deploy.model_cache start -->
+```bash
+# only when MODEL_CACHE=none:
+export MODEL_CACHE_VOLUMES_JSON='[{"name":"model-cache","emptyDir":{}}]'
+
+# only when MODEL_CACHE=pvc:
+if [ -z "${MODEL_CACHE_STORAGE_CLASS}" ]; then
+  MODEL_CACHE_STORAGE_CLASS=$(kubectl get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
+  [ -n "${MODEL_CACHE_STORAGE_CLASS}" ] \
+    || { echo "no default StorageClass; set MODEL_CACHE_STORAGE_CLASS" >&2; exit 1; }
+fi
+export MODEL_CACHE_STORAGE_CLASS
+
+envsubst '${MODEL_CACHE_PVC} ${MODEL_CACHE_SIZE} ${MODEL_CACHE_STORAGE_CLASS} ${MODEL_CACHE_ACCESS_MODE}' \
+  < ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/model-cache/pvc.yaml \
+  | kubectl apply -n ${NAMESPACE} -f -
+export MODEL_CACHE_VOLUMES_JSON="[{\"name\":\"model-cache\",\"persistentVolumeClaim\":{\"claimName\":\"${MODEL_CACHE_PVC}\"}}]"
+```
+<!-- guide:deploy.model_cache end -->
+
+Then apply the model servers:
 
 <!-- guide:deploy.modelserver start -->
 ```bash
 # only when PLACEMENT=gpu-nodes:
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
-  | envsubst '${MODEL_A} ${MODEL_B}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 # only when PLACEMENT=nodes:
@@ -328,7 +382,7 @@ kubectl get node ${PLACEMENT_NODES//,/ } -o name
 export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
 
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
-  | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 # only when PLACEMENT=taint:
@@ -341,7 +395,7 @@ echo "${TAINTED_NODES}"
 export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
 
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
-  | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
@@ -374,7 +428,7 @@ for slot in model-a model-b; do
     deployment/fma-requester-${slot} -n ${NAMESPACE} --timeout=240s
 done
 
-kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
+kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPACE}
 ```
 <!-- guide:deploy.keda end -->
 
@@ -427,7 +481,7 @@ kubectl run curl-test --rm -i --restart=Never \
 
 <!-- llm-d-cicd:skip start -->
 ```bash
-kubectl get deployment -l app=fma-requester -n ${NAMESPACE} -w
+kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPACE} -w
 ```
 <!-- llm-d-cicd:skip end -->
 

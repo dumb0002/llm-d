@@ -25,7 +25,7 @@ env:
     MODEL_B: { default: "Qwen/Qwen3-14B" }
 
     # Where the launcher and requester pods run.
-    # `gpu-nodes` = one launcher on every node labelled
+    # `gpu-nodes` = launchers on every node labelled
     #   nvidia.com/gpu.present=true; requesters go wherever a GPU is free.
     # `nodes` = launchers and requesters only on the nodes in PLACEMENT_NODES.
     # `taint` = launchers and requesters only on the GPU nodes tainted
@@ -38,6 +38,21 @@ env:
     # for a taint that has none.
     PLACEMENT_TAINT_KEY: { default: "" }
     PLACEMENT_TAINT_VALUE: { default: "" }
+
+    # Where the launchers keep downloaded weights and vLLM's compile cache.
+    # `none` = an emptyDir per launcher pod: every new launcher downloads the
+    #   models again.
+    # `pvc` = the PersistentVolumeClaim MODEL_CACHE_PVC, shared by every
+    #   launcher and kept across deployments; only the first launcher to need
+    #   a model downloads it.
+    MODEL_CACHE: { default: none, values: [none, pvc] }
+    MODEL_CACHE_PVC: { default: "fma-model-cache" }
+    MODEL_CACHE_SIZE: { default: "100Gi" }
+    # Empty selects the cluster's default StorageClass.
+    MODEL_CACHE_STORAGE_CLASS: { default: "" }
+    # ReadWriteMany shares the cache across nodes. ReadWriteOnce works only
+    # when every launcher is on one node (PLACEMENT=nodes with one node).
+    MODEL_CACHE_ACCESS_MODE: { default: ReadWriteMany, values: [ReadWriteMany, ReadWriteOnce] }
 
     # VERIFICATION
     CURL_TEST_IMAGE: { default: "cfmanteiga/alpine-bash-curl-jq:latest" }
@@ -162,6 +177,27 @@ deploy:
           | envsubst '${MODEL_A} ${MODEL_B}' \
           | kubectl apply -n ${NAMESPACE} -f -
 
+  # The volume behind the launchers' /model-cache mount, as the JSON volume
+  # list the modelserver step renders into the LauncherConfig.
+  model_cache:
+    - when: {MODEL_CACHE: [none]}
+      run: |
+        export MODEL_CACHE_VOLUMES_JSON='[{"name":"model-cache","emptyDir":{}}]'
+    # The PVC is not deleted by cleanup, so the cache survives redeployments.
+    - when: {MODEL_CACHE: [pvc]}
+      run: |
+        if [ -z "${MODEL_CACHE_STORAGE_CLASS}" ]; then
+          MODEL_CACHE_STORAGE_CLASS=$(kubectl get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
+          [ -n "${MODEL_CACHE_STORAGE_CLASS}" ] \
+            || { echo "no default StorageClass; set MODEL_CACHE_STORAGE_CLASS" >&2; exit 1; }
+        fi
+        export MODEL_CACHE_STORAGE_CLASS
+
+        envsubst '${MODEL_CACHE_PVC} ${MODEL_CACHE_SIZE} ${MODEL_CACHE_STORAGE_CLASS} ${MODEL_CACHE_ACCESS_MODE}' \
+          < ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/model-cache/pvc.yaml \
+          | kubectl apply -n ${NAMESPACE} -f -
+        export MODEL_CACHE_VOLUMES_JSON="[{\"name\":\"model-cache\",\"persistentVolumeClaim\":{\"claimName\":\"${MODEL_CACHE_PVC}\"}}]"
+
   # Deploys the FMA custom resources (one LauncherConfig and
   # LauncherPopulationPolicy, one InferenceServerConfig per model) AND one
   # requester Deployment per model, each at 1 replica -- NOT 0. The queue metric
@@ -173,7 +209,7 @@ deploy:
     - when: {PLACEMENT: [gpu-nodes]}
       run: |
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
-          | envsubst '${MODEL_A} ${MODEL_B}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}' \
           | kubectl apply -n ${NAMESPACE} -f -
     # placement/nodes adds a kubernetes.io/hostname match, from the JSON array
     # PLACEMENT_NODES_JSON, to the LauncherPopulationPolicy and the requesters.
@@ -185,7 +221,7 @@ deploy:
         export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
 
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
-          | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
           | kubectl apply -n ${NAMESPACE} -f -
     # A pod cannot select nodes by taint, so the GPU nodes carrying the taint
     # are looked up here and pinned by name; placement/taint also adds the
@@ -201,7 +237,7 @@ deploy:
         export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
 
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
-          | envsubst '${MODEL_A} ${MODEL_B} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
           | kubectl apply -n ${NAMESPACE} -f -
     - run: |
         kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
@@ -228,7 +264,7 @@ deploy:
             deployment/fma-requester-${slot} -n ${NAMESPACE} --timeout=240s
         done
 
-        kubectl get deployment -l app=fma-requester -n ${NAMESPACE}
+        kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPACE}
 
 verify:
   endpoint:

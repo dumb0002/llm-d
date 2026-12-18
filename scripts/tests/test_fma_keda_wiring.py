@@ -41,9 +41,14 @@ DEFAULT_MODELS = {
 }
 
 
+EMPTYDIR_CACHE = '[{"name":"model-cache","emptyDir":{}}]'
+
+
 def _render(overlay: str, models: dict[str, str] = DEFAULT_MODELS) -> list[dict]:
     """Render an overlay as the guide applies it: kustomize, then envsubst of
-    the given variables (by default MODEL_A and MODEL_B)."""
+    the given variables (by default MODEL_A and MODEL_B, with the emptyDir
+    model cache)."""
+    models = {"MODEL_CACHE_VOLUMES_JSON": EMPTYDIR_CACHE} | models
     path = GUIDE_DIR / overlay
     if kubectl := shutil.which("kubectl"):
         cmd = [kubectl, "kustomize", str(path)]
@@ -129,6 +134,12 @@ def test_requesters_name_their_model_config_and_share_one_launcher_config():
     assert sorted(iscs) == sorted(f"fma-isc-{m}" for m in MODELS)
     assert list(launcher_configs) == ["fma-launcher"]
     assert launcher_configs["fma-launcher"]["spec"]["maxInstances"] >= len(MODELS)
+    # One launcher per model on each node, so the populator never deletes the
+    # launcher holding a model's sleeping instance.
+    (lpp,) = _named(docs, "LauncherPopulationPolicy").values()
+    assert lpp["spec"]["countForLauncher"] == [
+        {"launcherConfigName": "fma-launcher", "launcherCount": len(MODELS)}
+    ]
     for model in MODELS:
         dep = requesters[f"fma-requester-{model}"]
         assert dep["spec"]["replicas"] == 1
@@ -167,12 +178,15 @@ def test_routes_match_the_ipp_base_model_of_their_pools_model():
         }]
 
 
-@pytest.mark.parametrize("overlay", ["modelserver", "routing"])
-def test_overlays_are_applied_through_envsubst_of_the_model_variables(overlay):
+@pytest.mark.parametrize("overlay, variables", [
+    ("modelserver", "${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}"),
+    ("routing", "${MODEL_A} ${MODEL_B}"),
+])
+def test_overlays_are_applied_through_envsubst_of_the_model_variables(overlay, variables):
     script = guide.emit_script(DATA, ["deploy"], {"REPO_ROOT": str(REPO_ROOT)}, contexts={"ci"})
     expected = (
         f"kubectl kustomize ${{REPO_ROOT}}/guides/fast-model-actuation/${{GUIDE_NAME}}/{overlay} \\\n"
-        "  | envsubst '${MODEL_A} ${MODEL_B}' \\\n"
+        f"  | envsubst '{variables}' \\\n"
         "  | kubectl apply -n ${NAMESPACE} -f -"
     )
     assert expected in script
@@ -311,22 +325,24 @@ def test_only_taint_placement_tolerates_the_taint(overlay, tolerated):
 
 
 def _run_modelserver_step(tmp_path: Path, variables: dict[str, str], nodes: str) -> subprocess.CompletedProcess:
-    """Run the emitted modelserver step with kubectl stubbed: `get nodes`
-    prints ``nodes``, `kustomize` runs for real, `apply` saves its input."""
+    """Run the emitted model_cache and modelserver steps with kubectl stubbed:
+    `get nodes` prints ``nodes``, `get storageclass` prints a default class,
+    `kustomize` runs for real, `apply` appends its input to applied.yaml."""
     kubectl = shutil.which("kubectl")
     if not kubectl:
         pytest.skip("kubectl is required to render the placement overlays")
     if not shutil.which("envsubst"):
         pytest.skip("envsubst is required to render the placement overlays")
     script = guide.emit_script(
-        DATA, ["env", "deploy.modelserver"], {"REPO_ROOT": str(REPO_ROOT), **variables},
+        DATA, ["env", "deploy.model_cache", "deploy.modelserver"],
+        {"REPO_ROOT": str(REPO_ROOT), **variables},
         contexts={"ci"},
     )
     stubs = (
         f'kubectl() {{ case "$1" in\n'
         f'  kustomize) "{kubectl}" "$@";;\n'
-        f'  apply) cat > "{tmp_path}/applied.yaml";;\n'
-        f'  get) [ "$2" != nodes ] || printf "{nodes}";;\n'
+        f'  apply) {{ cat; echo "---"; }} >> "{tmp_path}/applied.yaml";;\n'
+        f'  get) case "$2" in nodes) printf "{nodes}";; storageclass) printf default-sc;; esac;;\n'
         f'esac; }}\n'
     )
     return subprocess.run(["bash", "-c", stubs + script], capture_output=True, text=True, timeout=60)
@@ -366,3 +382,61 @@ def test_placement_without_nodes_fails_before_applying(tmp_path, variables, node
     assert result.returncode != 0
     assert message in result.stderr
     assert not (tmp_path / "applied.yaml").exists()
+
+
+def _applied(tmp_path: Path) -> list[dict]:
+    return [x for x in yaml.safe_load_all((tmp_path / "applied.yaml").read_text()) if x]
+
+
+def _launcher_volumes(docs: list[dict]) -> list[dict]:
+    (launcher,) = _named(docs, "LauncherConfig").values()
+    spec = launcher["spec"]["podTemplate"]["spec"]
+    (container,) = spec["containers"]
+    env = {e["name"]: e["value"] for e in container["env"]}
+    # HF_HOME and the compile cache sit on the mounted volume in every mode.
+    assert container["volumeMounts"] == [{"name": "model-cache", "mountPath": "/model-cache"}]
+    assert env["HF_HOME"] == "/model-cache/huggingface"
+    assert env["VLLM_CACHE_ROOT"] == "/model-cache/vllm"
+    return spec["volumes"]
+
+
+def test_default_model_cache_is_an_emptydir_and_creates_no_claim(tmp_path):
+    result = _run_modelserver_step(tmp_path, {}, "")
+    assert result.returncode == 0, result.stderr
+    docs = _applied(tmp_path)
+    assert _launcher_volumes(docs) == [{"name": "model-cache", "emptyDir": {}}]
+    assert not _named(docs, "PersistentVolumeClaim")
+
+
+@pytest.mark.parametrize("storage_class, expected_class", [
+    ("", "default-sc"),
+    ("fast-rwx", "fast-rwx"),
+])
+def test_pvc_model_cache_creates_the_claim_the_launchers_mount(tmp_path, storage_class, expected_class):
+    result = _run_modelserver_step(
+        tmp_path,
+        {"MODEL_CACHE": "pvc", "MODEL_CACHE_STORAGE_CLASS": storage_class,
+         "PLACEMENT": "nodes", "PLACEMENT_NODES": "node-1,node-2"},
+        "",
+    )
+    assert result.returncode == 0, result.stderr
+    docs = _applied(tmp_path)
+    (claim,) = _named(docs, "PersistentVolumeClaim").values()
+    static = DATA["env"]["static"]
+    assert claim["metadata"]["name"] == static["MODEL_CACHE_PVC"]["default"]
+    assert claim["spec"] == {
+        "accessModes": ["ReadWriteMany"],
+        "storageClassName": expected_class,
+        "resources": {"requests": {"storage": static["MODEL_CACHE_SIZE"]["default"]}},
+    }
+    assert _launcher_volumes(docs) == [
+        {"name": "model-cache", "persistentVolumeClaim": {"claimName": claim["metadata"]["name"]}}
+    ]
+    # The cache composes with placement.
+    (lpp,) = _named(docs, "LauncherPopulationPolicy").values()
+    assert lpp["spec"]["enhancedNodeSelector"]["labelSelector"]["matchExpressions"] == [HOSTNAME_MATCH]
+
+
+def test_cleanup_keeps_the_model_cache_claim():
+    script = guide.emit_script(DATA, ["cleanup"], {"REPO_ROOT": str(REPO_ROOT)}, contexts={"ci"})
+    assert "pvc" not in script.lower()

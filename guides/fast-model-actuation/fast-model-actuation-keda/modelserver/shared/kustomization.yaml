@@ -2,7 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # The base guide's LauncherConfig and LauncherPopulationPolicy, shared by both
-# models. The base guide's single-model InferenceServerConfig and requester
+# models, with two launchers per node. The base guide's single-model InferenceServerConfig and requester
 # Deployment are dropped; ../models/<model> supplies one of each per model.
 resources:
   - ../../../modelserver
@@ -20,6 +20,19 @@ patches:
       kind: Deployment
       metadata:
         name: fma-requester
+  # Two launchers per node, one per model. The dual-pods controller binds each
+  # awake requester to its own launcher; with one launcher per node, the
+  # launcher-populator deletes the second launcher once its model scales to
+  # zero, and the sleeping instance and its Hugging Face cache go with it.
+  - target:
+      group: fma.llm-d.ai
+      version: v1alpha1
+      kind: LauncherPopulationPolicy
+      name: fma-lpp
+    patch: |-
+      - op: replace
+        path: /spec/countForLauncher/0/launcherCount
+        value: 2
   - target:
       group: fma.llm-d.ai
       version: v1alpha1
@@ -40,13 +53,32 @@ patches:
           limits:
             cpu: "8"
             memory: "96Gi"
-      # Hugging Face cache for the launcher and every vLLM instance in it. Set on
-      # the container, not in the InferenceServerConfig env_vars: the launcher
-      # imports vLLM (and huggingface_hub) before applying per-instance
-      # env_vars, so an HF_HOME there reaches only vLLM's engine process and
-      # splits the cache between two directories.
+      # Model cache for the launcher and every vLLM instance in it: Hugging Face
+      # downloads under HF_HOME and vLLM's torch.compile cache under
+      # VLLM_CACHE_ROOT, both on the model-cache volume. Set on the container,
+      # not in the InferenceServerConfig env_vars: the launcher imports vLLM
+      # (and huggingface_hub) before applying per-instance env_vars, so an
+      # HF_HOME there reaches only vLLM's engine process and splits the cache
+      # between two directories.
       - op: add
         path: /spec/podTemplate/spec/containers/0/env/-
         value:
           name: HF_HOME
-          value: "/tmp/hf_cache"
+          value: "/model-cache/huggingface"
+      - op: add
+        path: /spec/podTemplate/spec/containers/0/env/-
+        value:
+          name: VLLM_CACHE_ROOT
+          value: "/model-cache/vllm"
+      - op: add
+        path: /spec/podTemplate/spec/containers/0/volumeMounts
+        value:
+          - name: model-cache
+            mountPath: /model-cache
+      # ${MODEL_CACHE_VOLUMES_JSON} is the volume list, filled in by envsubst at
+      # apply time (guide.yaml): an emptyDir per launcher pod for
+      # MODEL_CACHE=none, or the PersistentVolumeClaim from model-cache/pvc.yaml
+      # for MODEL_CACHE=pvc.
+      - op: add
+        path: /spec/podTemplate/spec/volumes
+        value: ${MODEL_CACHE_VOLUMES_JSON}
