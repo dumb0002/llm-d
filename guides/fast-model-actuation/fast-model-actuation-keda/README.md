@@ -28,10 +28,10 @@ requester pod -> launcher pod (vLLM: MODEL_B awake, MODEL_A asleep)
 | Request routing          | IPP (`base-model-to-header`) + one `HTTPRoute` per model      |
 | Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
 | Requester replicas       | Per model: `KEDA_MIN_REPLICAS` (default 1; 0 = scale-from-zero) … `KEDA_MAX_REPLICAS` (default 2) |
-| Scale-to-zero delay      | `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
-| Launchers                | 2 per node chosen by `PLACEMENT`, up to 2 vLLM instances each |
+| Scaling delays           | Scale-up: none; scale-to-zero: `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
+| Launchers                | `LAUNCHER_COUNT` (default 2) per node chosen by `PLACEMENT`, up to 2 vLLM instances each |
 | GPUs per requester pod   | 1                                                            |
-| Scale metric             | `llm_d_epp_flow_control_queue_size` per pool (threshold `1`, activation `0`) |
+| Scale metric             | `KEDA_METRIC`: `running` (default) = `llm_d_epp_request_running` per model, `KEDA_RUNNING_TARGET` (default 8) per replica; `queue` = `llm_d_epp_flow_control_queue_size` per pool, threshold `1` |
 | Autoscaler               | One KEDA `ScaledObject` per requester Deployment |
 
 ## Prerequisites
@@ -77,6 +77,9 @@ export MODEL_CACHE_PVC=fma-model-cache
 export MODEL_CACHE_SIZE=100Gi
 export MODEL_CACHE_STORAGE_CLASS=
 export MODEL_CACHE_ACCESS_MODE=ReadWriteMany # options: ReadWriteMany, ReadWriteOnce
+export LAUNCHER_COUNT=2
+export KEDA_METRIC=running # options: running, queue
+export KEDA_RUNNING_TARGET=8
 export KEDA_MIN_REPLICAS=1 # options: 0, 1
 export KEDA_MAX_REPLICAS=2
 export CURL_TEST_IMAGE=cfmanteiga/alpine-bash-curl-jq:latest
@@ -131,9 +134,9 @@ kubectl create namespace ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -
 
 | `PLACEMENT`           | Launchers                                         | Requesters                                   | Also set |
 | --------------------- | ------------------------------------------------- | -------------------------------------------- | -------- |
-| `gpu-nodes` (default) | Two on every node labelled `nvidia.com/gpu.present=true` | Any node with a free GPU              | — |
-| `nodes`               | Two on each listed node                           | Only the listed nodes                        | `PLACEMENT_NODES` |
-| `taint`               | Two on each GPU node with the taint, tolerating it | Only those nodes, tolerating the taint      | `PLACEMENT_TAINT_KEY`, `PLACEMENT_TAINT_VALUE` |
+| `gpu-nodes` (default) | `LAUNCHER_COUNT` on every node labelled `nvidia.com/gpu.present=true` | Any node with a free GPU              | — |
+| `nodes`               | `LAUNCHER_COUNT` on each listed node              | Only the listed nodes                        | `PLACEMENT_NODES` |
+| `taint`               | `LAUNCHER_COUNT` on each GPU node with the taint, tolerating it | Only those nodes, tolerating the taint      | `PLACEMENT_TAINT_KEY`, `PLACEMENT_TAINT_VALUE` |
 
 `taint` looks up the tainted GPU nodes and pins to them by name ([`placement/`](./placement)). The step fails if a node is missing or no node has the taint. By name:
 
@@ -342,9 +345,12 @@ Then the model servers:
 
 <!-- guide:deploy.modelserver start -->
 ```bash
+[ "${LAUNCHER_COUNT}" -ge 1 ] 2>/dev/null \
+  || { echo "LAUNCHER_COUNT must be a positive integer" >&2; exit 1; }
+
 # only when PLACEMENT=gpu-nodes:
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
-  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 # only when PLACEMENT=nodes:
@@ -354,7 +360,7 @@ kubectl get node ${PLACEMENT_NODES//,/ } -o name
 export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
 
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
-  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 # only when PLACEMENT=taint:
@@ -367,7 +373,7 @@ echo "${TAINTED_NODES}"
 export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
 
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
-  | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
+  | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
@@ -377,12 +383,14 @@ kubectl rollout status deployment/fma-requester-model-b -n ${NAMESPACE} --timeou
 
 ### 9. Enable KEDA Autoscaling
 
-One `ScaledObject` per model from [`keda/`](./keda/kustomization.yaml), querying Thanos Querier:
+One `ScaledObject` per model, querying Thanos Querier. `KEDA_METRIC` picks the trigger:
 
-| `ScaledObject`                         | Scales                     | Query                                                                     |
-| -------------------------------------- | -------------------------- | ------------------------------------------------------------------------- |
-| `fast-model-actuation-keda-model-a`   | `fma-requester-model-a`   | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-a"})`  |
-| `fast-model-actuation-keda-model-b`  | `fma-requester-model-b`  | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-b"})` |
+| `KEDA_METRIC`       | Overlay                                               | Query (model-a)                                                            | Target per replica |
+| ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------- | ------------------ |
+| `running` (default) | [`keda-running/`](./keda-running/kustomization.yaml) | `sum(llm_d_epp_request_running{model_name="${MODEL_A}"})`                  | `KEDA_RUNNING_TARGET` in-flight requests |
+| `queue`             | [`keda/`](./keda/kustomization.yaml)                 | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-a"})` | 1 queued request |
+
+The `ScaledObject`s are `fast-model-actuation-keda-model-a` and `-model-b`, scaling `fma-requester-model-a` and `-model-b`. Scale-up has no stabilization delay.
 
 Replicas range from `KEDA_MIN_REPLICAS` to `KEDA_MAX_REPLICAS`, one GPU each. With `KEDA_MIN_REPLICAS=0` the idle requesters scale to zero (about a minute) and their vLLM instances sleep.
 
@@ -390,8 +398,19 @@ Replicas range from `KEDA_MIN_REPLICAS` to `KEDA_MAX_REPLICAS`, one GPU each. Wi
 ```bash
 [ "${KEDA_MAX_REPLICAS}" -ge 1 ] && [ "${KEDA_MAX_REPLICAS}" -ge "${KEDA_MIN_REPLICAS}" ] \
   || { echo "KEDA_MAX_REPLICAS must be at least 1 and at least KEDA_MIN_REPLICAS" >&2; exit 1; }
+
+# only when KEDA_METRIC=queue:
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda \
   | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS}' \
+  | kubectl apply -n ${NAMESPACE} -f -
+
+# only when KEDA_METRIC=running:
+[ "${KEDA_RUNNING_TARGET}" -ge 1 ] 2>/dev/null \
+  || { echo "KEDA_RUNNING_TARGET must be a positive integer" >&2; exit 1; }
+# Quoted: KEDA trigger metadata values are strings.
+export KEDA_RUNNING_TARGET_JSON="\"${KEDA_RUNNING_TARGET}\""
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda-running \
+  | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 for slot in model-a model-b; do
@@ -410,7 +429,7 @@ kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPAC
 <!-- guide:deploy.keda end -->
 
 > [!NOTE]
-> Queries match `inference_pool` across namespaces; run one copy per cluster or add a `namespace` label in `keda/models/<slot>/kustomization.yaml`.
+> Queries match `model_name` or `inference_pool` across namespaces; run one copy per cluster or add a `namespace` label to the queries in `keda-running/kustomization.yaml` or `keda/models/<slot>/kustomization.yaml`.
 
 ## Verification
 

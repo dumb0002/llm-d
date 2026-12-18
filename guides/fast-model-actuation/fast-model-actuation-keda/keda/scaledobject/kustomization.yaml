@@ -46,6 +46,10 @@ patches:
       - op: replace
         path: /spec/advanced/horizontalPodAutoscalerConfig/behavior/scaleDown/stabilizationWindowSeconds
         value: 30
+      # No scale-up delay: new requesters start as soon as KEDA asks.
+      - op: replace
+        path: /spec/advanced/horizontalPodAutoscalerConfig/behavior/scaleUp/stabilizationWindowSeconds
+        value: 0
       - op: remove
         path: /spec/advanced/horizontalPodAutoscalerConfig/name
       # Replaces the upstream query's envsubst placeholders; each

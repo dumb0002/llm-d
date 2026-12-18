@@ -2,8 +2,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # The base guide's LauncherConfig and LauncherPopulationPolicy, shared by both
-# models, with two launchers per node. The base guide's single-model InferenceServerConfig and requester
-# Deployment are dropped; ../models/<model> supplies one of each per model.
+# models, with ${LAUNCHER_COUNT} launchers per node. The base guide's single-model
+# InferenceServerConfig and requester Deployment are dropped; ../models/<model>
+# supplies one of each per model.
 resources:
   - ../../../modelserver
 
@@ -20,8 +21,8 @@ patches:
       kind: Deployment
       metadata:
         name: fma-requester
-  # One launcher per model per node; with one, the populator deletes the
-  # second launcher (and its sleeping model) on scale-to-zero.
+  # Launchers per node (envsubst). Fewer launchers than GPUs in use lets the
+  # populator delete a launcher holding a sleeping model.
   - target:
       group: fma.llm-d.ai
       version: v1alpha1
@@ -30,7 +31,7 @@ patches:
     patch: |-
       - op: replace
         path: /spec/countForLauncher/0/launcherCount
-        value: 2
+        value: ${LAUNCHER_COUNT}
   - target:
       group: fma.llm-d.ai
       version: v1alpha1

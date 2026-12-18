@@ -52,6 +52,8 @@ def _render(overlay: str, models: dict[str, str] = DEFAULT_MODELS) -> list[dict]
         "MODEL_CACHE_VOLUMES_JSON": EMPTYDIR_CACHE,
         "KEDA_MIN_REPLICAS": DATA["env"]["static"]["KEDA_MIN_REPLICAS"]["default"],
         "KEDA_MAX_REPLICAS": DATA["env"]["static"]["KEDA_MAX_REPLICAS"]["default"],
+        "LAUNCHER_COUNT": DATA["env"]["static"]["LAUNCHER_COUNT"]["default"],
+        "KEDA_RUNNING_TARGET_JSON": '"' + DATA["env"]["static"]["KEDA_RUNNING_TARGET"]["default"] + '"',
     } | models
     path = GUIDE_DIR / overlay
     if kubectl := shutil.which("kubectl"):
@@ -183,7 +185,7 @@ def test_routes_match_the_ipp_base_model_of_their_pools_model():
 
 
 @pytest.mark.parametrize("overlay, variables", [
-    ("modelserver", "${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}"),
+    ("modelserver", "${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON}"),
     ("routing", "${MODEL_A} ${MODEL_B}"),
 ])
 def test_overlays_are_applied_through_envsubst_of_the_model_variables(overlay, variables):
@@ -229,6 +231,7 @@ def test_scaledobjects_scale_each_requester_on_its_pools_queue(min_replicas, max
         # The scale-down window the guide's 240s scale-to-zero wait budgets for.
         behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
         assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 30
+        assert behavior["scaleUp"]["stabilizationWindowSeconds"] == 0
         (trigger,) = spec["triggers"]
         assert trigger["metadata"]["query"].strip() == (
             f'sum(llm_d_epp_flow_control_queue_size{{inference_pool="fma-keda-{model}"}})'
@@ -453,7 +456,8 @@ def test_cleanup_keeps_the_model_cache_claim():
 @pytest.mark.parametrize("min_replicas, waits_for_zero", [("0", True), ("1", False)])
 def test_keda_step_waits_for_zero_only_when_scaling_from_zero(min_replicas, waits_for_zero):
     script = guide.emit_script(
-        DATA, ["env", "deploy.keda"], {"REPO_ROOT": str(REPO_ROOT), "KEDA_MIN_REPLICAS": min_replicas},
+        DATA, ["env", "deploy.keda"],
+        {"REPO_ROOT": str(REPO_ROOT), "KEDA_MIN_REPLICAS": min_replicas, "KEDA_METRIC": "queue"},
         contexts={"ci"},
     )
     assert ("--for=jsonpath='{.spec.replicas}'=0" in script) == waits_for_zero
@@ -480,3 +484,71 @@ def test_keda_step_rejects_a_ceiling_below_the_floor(tmp_path, min_replicas, max
     assert (result.returncode == 0) == ok, result.stderr
     if not ok:
         assert "KEDA_MAX_REPLICAS must be at least 1" in result.stderr
+
+
+@pytest.mark.parametrize("count", ["2", "7"])
+def test_launcher_count_sets_launchers_per_node(count):
+    (lpp,) = _named(_render("modelserver", DEFAULT_MODELS | {"LAUNCHER_COUNT": count}), "LauncherPopulationPolicy").values()
+    assert lpp["spec"]["countForLauncher"][0]["launcherCount"] == int(count)
+
+
+@pytest.mark.parametrize("count, ok", [("2", True), ("7", True), ("0", False), ("x", False)])
+def test_modelserver_step_rejects_a_bad_launcher_count(tmp_path, count, ok):
+    script = guide.emit_script(
+        DATA, ["env", "deploy.modelserver"], {"REPO_ROOT": str(REPO_ROOT), "LAUNCHER_COUNT": count},
+        contexts={"ci"},
+    )
+    stubs = 'kubectl() { :; }\nenvsubst() { :; }\n'
+    result = subprocess.run(["bash", "-c", stubs + script], capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == ok, result.stderr
+    if not ok:
+        assert "LAUNCHER_COUNT must be a positive integer" in result.stderr
+
+
+def test_running_metric_scales_each_requester_on_its_models_in_flight_requests():
+    models = {"MODEL_A": "example-org/model-one", "MODEL_B": "example-org/model-two",
+              "KEDA_RUNNING_TARGET_JSON": '"5"'}
+    queue = _named(_render("keda"), "ScaledObject")
+    scaled = _named(_render("keda-running", models), "ScaledObject")
+    assert sorted(scaled) == sorted(queue)
+    for slot, var in MODEL_VARS.items():
+        name = f"fast-model-actuation-keda-{slot}"
+        (trigger,) = scaled[name]["spec"]["triggers"]
+        assert trigger["metadata"]["query"].strip() == (
+            f'sum(llm_d_epp_request_running{{model_name="{models[var]}"}})'
+        )
+        assert trigger["metadata"]["threshold"] == "5"
+        assert trigger["metricType"] == "AverageValue"
+        # Everything else (target, bounds, auth) matches the queue ScaledObject.
+        assert {k: v for k, v in scaled[name]["spec"].items() if k != "triggers"} == {
+            k: v for k, v in queue[name]["spec"].items() if k != "triggers"
+        }
+        (queue_trigger,) = queue[name]["spec"]["triggers"]
+        assert trigger["authenticationRef"] == queue_trigger["authenticationRef"]
+        assert trigger["metadata"]["serverAddress"] == queue_trigger["metadata"]["serverAddress"]
+
+
+@pytest.mark.parametrize("metric, overlay", [("queue", "keda"), ("running", "keda-running")])
+def test_keda_step_applies_the_overlay_for_its_metric(metric, overlay):
+    script = guide.emit_script(
+        DATA, ["env", "deploy.keda"], {"REPO_ROOT": str(REPO_ROOT), "KEDA_METRIC": metric},
+        contexts={"ci"},
+    )
+    applied = re.findall(r"\$\{GUIDE_NAME\}/(keda[\w-]*) \\", script)
+    assert applied == [overlay]
+
+
+@pytest.mark.parametrize("target, ok", [("8", True), ("0", False), ("x", False)])
+def test_keda_step_rejects_a_bad_running_target(target, ok):
+    script = guide.emit_script(
+        DATA, ["env", "deploy.keda"],
+        {"REPO_ROOT": str(REPO_ROOT), "KEDA_METRIC": "running", "KEDA_RUNNING_TARGET": target},
+        contexts={"ci"},
+    )
+    stubs = 'kubectl() { :; }\nenvsubst() { :; }\n'
+    result = subprocess.run(["bash", "-c", stubs + script], capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == ok, result.stderr
+
+
+def test_keda_metric_defaults_to_running_requests():
+    assert DATA["env"]["static"]["KEDA_METRIC"]["default"] == "running"

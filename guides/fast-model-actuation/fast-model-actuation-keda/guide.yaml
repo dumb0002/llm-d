@@ -36,6 +36,13 @@ env:
     # ReadWriteOnce only with a single node.
     MODEL_CACHE_ACCESS_MODE: { default: ReadWriteMany, values: [ReadWriteMany, ReadWriteOnce] }
 
+    # Launchers per node: at least the GPUs the models use on a node.
+    LAUNCHER_COUNT: { default: "2" }
+
+    # running: llm_d_epp_request_running; queue: llm_d_epp_flow_control_queue_size.
+    KEDA_METRIC: { default: running, values: [running, queue] }
+    # running: in-flight requests per replica.
+    KEDA_RUNNING_TARGET: { default: "8" }
     # 0 = scale-from-zero.
     KEDA_MIN_REPLICAS: { default: "1", values: ["0", "1"] }
     # Per model; one GPU per replica.
@@ -188,10 +195,13 @@ deploy:
   # The rollout waits allow for a first pull of the launcher image (about 9 GB)
   # and a first download of each model (about 16 GB and 30 GB for the defaults).
   modelserver:
+    - run: |
+        [ "${LAUNCHER_COUNT}" -ge 1 ] 2>/dev/null \
+          || { echo "LAUNCHER_COUNT must be a positive integer" >&2; exit 1; }
     - when: {PLACEMENT: [gpu-nodes]}
       run: |
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/modelserver \
-          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON}' \
           | kubectl apply -n ${NAMESPACE} -f -
     - when: {PLACEMENT: [nodes]}
       run: |
@@ -201,7 +211,7 @@ deploy:
         export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${PLACEMENT_NODES//,/ } | sed 's/,$//')]"
 
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/nodes \
-          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON}' \
           | kubectl apply -n ${NAMESPACE} -f -
     # Pods can't select by taint: look up the tainted nodes and pin by name.
     - when: {PLACEMENT: [taint]}
@@ -215,7 +225,7 @@ deploy:
         export PLACEMENT_NODES_JSON="[$(printf '"%s",' ${TAINTED_NODES} | sed 's/,$//')]"
 
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/placement/taint \
-          | envsubst '${MODEL_A} ${MODEL_B} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
+          | envsubst '${MODEL_A} ${MODEL_B} ${LAUNCHER_COUNT} ${MODEL_CACHE_VOLUMES_JSON} ${PLACEMENT_NODES_JSON} ${PLACEMENT_TAINT_KEY} ${PLACEMENT_TAINT_VALUE}' \
           | kubectl apply -n ${NAMESPACE} -f -
     - run: |
         kubectl rollout status deployment/fma-requester-model-a -n ${NAMESPACE} --timeout=1800s
@@ -226,10 +236,21 @@ deploy:
     - run: |
         [ "${KEDA_MAX_REPLICAS}" -ge 1 ] && [ "${KEDA_MAX_REPLICAS}" -ge "${KEDA_MIN_REPLICAS}" ] \
           || { echo "KEDA_MAX_REPLICAS must be at least 1 and at least KEDA_MIN_REPLICAS" >&2; exit 1; }
+    - when: {KEDA_METRIC: [queue]}
+      run: |
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda \
           | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS}' \
           | kubectl apply -n ${NAMESPACE} -f -
-
+    - when: {KEDA_METRIC: [running]}
+      run: |
+        [ "${KEDA_RUNNING_TARGET}" -ge 1 ] 2>/dev/null \
+          || { echo "KEDA_RUNNING_TARGET must be a positive integer" >&2; exit 1; }
+        # Quoted: KEDA trigger metadata values are strings.
+        export KEDA_RUNNING_TARGET_JSON="\"${KEDA_RUNNING_TARGET}\""
+        kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda-running \
+          | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
+          | kubectl apply -n ${NAMESPACE} -f -
+    - run: |
         for slot in model-a model-b; do
           kubectl wait --for=condition=Ready --timeout=120s \
             scaledobject/${GUIDE_NAME}-${slot} -n ${NAMESPACE}
