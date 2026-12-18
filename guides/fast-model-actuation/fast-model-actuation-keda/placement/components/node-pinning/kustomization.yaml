@@ -1,12 +1,4 @@
-# Pins the launchers and both requester Deployments to the nodes named in
-# ${PLACEMENT_NODES_JSON}, a JSON array of node names such as
-# ["node-1","node-2"]. envsubst fills it in at apply time (guide.yaml).
-#
-# The LauncherPopulationPolicy keeps its GPU-node label and adds a hostname
-# match, so launchers start only on the listed nodes. The requesters get the
-# same hostname match as required node affinity; the dual-pods controller binds
-# each requester to a launcher on the requester's own node, so both halves of a
-# pair land on a listed node.
+# Pins launchers and requesters to ${PLACEMENT_NODES_JSON} (JSON array, envsubst).
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 

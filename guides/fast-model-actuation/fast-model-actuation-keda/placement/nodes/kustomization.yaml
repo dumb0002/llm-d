@@ -1,5 +1,4 @@
-# modelserver/ with the launchers and requesters pinned to named nodes
-# (PLACEMENT=nodes).
+# PLACEMENT=nodes
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

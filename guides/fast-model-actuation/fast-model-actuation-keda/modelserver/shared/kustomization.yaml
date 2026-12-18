@@ -20,10 +20,8 @@ patches:
       kind: Deployment
       metadata:
         name: fma-requester
-  # Two launchers per node, one per model. The dual-pods controller binds each
-  # awake requester to its own launcher; with one launcher per node, the
-  # launcher-populator deletes the second launcher once its model scales to
-  # zero, and the sleeping instance and its Hugging Face cache go with it.
+  # One launcher per model per node; with one, the populator deletes the
+  # second launcher (and its sleeping model) on scale-to-zero.
   - target:
       group: fma.llm-d.ai
       version: v1alpha1
@@ -53,13 +51,8 @@ patches:
           limits:
             cpu: "8"
             memory: "96Gi"
-      # Model cache for the launcher and every vLLM instance in it: Hugging Face
-      # downloads under HF_HOME and vLLM's torch.compile cache under
-      # VLLM_CACHE_ROOT, both on the model-cache volume. Set on the container,
-      # not in the InferenceServerConfig env_vars: the launcher imports vLLM
-      # (and huggingface_hub) before applying per-instance env_vars, so an
-      # HF_HOME there reaches only vLLM's engine process and splits the cache
-      # between two directories.
+      # HF and vLLM compile caches on the model-cache volume. Set on the
+      # container: InferenceServerConfig env_vars reach only vLLM's engine.
       - op: add
         path: /spec/podTemplate/spec/containers/0/env/-
         value:
@@ -75,10 +68,7 @@ patches:
         value:
           - name: model-cache
             mountPath: /model-cache
-      # ${MODEL_CACHE_VOLUMES_JSON} is the volume list, filled in by envsubst at
-      # apply time (guide.yaml): an emptyDir per launcher pod for
-      # MODEL_CACHE=none, or the PersistentVolumeClaim from model-cache/pvc.yaml
-      # for MODEL_CACHE=pvc.
+      # emptyDir or PVC, per MODEL_CACHE (envsubst).
       - op: add
         path: /spec/podTemplate/spec/volumes
         value: ${MODEL_CACHE_VOLUMES_JSON}

@@ -1,7 +1,4 @@
-# Persistent model cache for the launchers (MODEL_CACHE=pvc). envsubst fills
-# the ${MODEL_CACHE_*} values at apply time (guide.yaml). ReadWriteMany lets
-# the launchers on every node share one copy of the weights; with
-# ReadWriteOnce, pin all launchers to one node with PLACEMENT=nodes.
+# Launcher model cache (MODEL_CACHE=pvc); values filled by envsubst.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

@@ -1,7 +1,4 @@
-# Lets the launchers and both requester Deployments run on nodes tainted
-# ${PLACEMENT_TAINT_KEY}=${PLACEMENT_TAINT_VALUE}, with any effect. envsubst
-# fills both in at apply time (guide.yaml). A toleration only permits a node;
-# node-pinning chooses the nodes.
+# Tolerates ${PLACEMENT_TAINT_KEY}=${PLACEMENT_TAINT_VALUE} (envsubst), any effect.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 

@@ -48,7 +48,11 @@ def _render(overlay: str, models: dict[str, str] = DEFAULT_MODELS) -> list[dict]
     """Render an overlay as the guide applies it: kustomize, then envsubst of
     the given variables (by default MODEL_A and MODEL_B, with the emptyDir
     model cache)."""
-    models = {"MODEL_CACHE_VOLUMES_JSON": EMPTYDIR_CACHE} | models
+    models = {
+        "MODEL_CACHE_VOLUMES_JSON": EMPTYDIR_CACHE,
+        "KEDA_MIN_REPLICAS": DATA["env"]["static"]["KEDA_MIN_REPLICAS"]["default"],
+        "KEDA_MAX_REPLICAS": DATA["env"]["static"]["KEDA_MAX_REPLICAS"]["default"],
+    } | models
     path = GUIDE_DIR / overlay
     if kubectl := shutil.which("kubectl"):
         cmd = [kubectl, "kustomize", str(path)]
@@ -206,8 +210,12 @@ def test_model_variables_reach_vllm_ipp_and_routes():
         assert rule["matches"][0]["headers"][0]["value"] == models[var]
 
 
-def test_scaledobjects_scale_each_requester_on_its_pools_queue():
-    scaled = _named(_render("keda"), "ScaledObject")
+@pytest.mark.parametrize("min_replicas, max_replicas", [("0", "2"), ("1", "4")])
+def test_scaledobjects_scale_each_requester_on_its_pools_queue(min_replicas, max_replicas):
+    scaled = _named(
+        _render("keda", {"KEDA_MIN_REPLICAS": min_replicas, "KEDA_MAX_REPLICAS": max_replicas}),
+        "ScaledObject",
+    )
     assert sorted(scaled) == sorted(f"fast-model-actuation-keda-{m}" for m in MODELS)
     for model in MODELS:
         obj = scaled[f"fast-model-actuation-keda-{model}"]
@@ -215,8 +223,8 @@ def test_scaledobjects_scale_each_requester_on_its_pools_queue():
         assert "namespace" not in obj["metadata"]
         spec = obj["spec"]
         assert spec["scaleTargetRef"]["name"] == f"fma-requester-{model}"
-        assert spec["minReplicaCount"] == 0
-        assert spec["maxReplicaCount"] == 2
+        assert spec["minReplicaCount"] == int(min_replicas)
+        assert spec["maxReplicaCount"] == int(max_replicas)
         assert spec["cooldownPeriod"] == 30
         # The scale-down window the guide's 240s scale-to-zero wait budgets for.
         behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
@@ -440,3 +448,35 @@ def test_pvc_model_cache_creates_the_claim_the_launchers_mount(tmp_path, storage
 def test_cleanup_keeps_the_model_cache_claim():
     script = guide.emit_script(DATA, ["cleanup"], {"REPO_ROOT": str(REPO_ROOT)}, contexts={"ci"})
     assert "pvc" not in script.lower()
+
+
+@pytest.mark.parametrize("min_replicas, waits_for_zero", [("0", True), ("1", False)])
+def test_keda_step_waits_for_zero_only_when_scaling_from_zero(min_replicas, waits_for_zero):
+    script = guide.emit_script(
+        DATA, ["env", "deploy.keda"], {"REPO_ROOT": str(REPO_ROOT), "KEDA_MIN_REPLICAS": min_replicas},
+        contexts={"ci"},
+    )
+    assert ("--for=jsonpath='{.spec.replicas}'=0" in script) == waits_for_zero
+    assert "| envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS}' \\\n" in script
+
+
+def test_keda_replica_bounds_default_to_one_and_two():
+    static = DATA["env"]["static"]
+    assert static["KEDA_MIN_REPLICAS"]["default"] == "1"
+    assert static["KEDA_MAX_REPLICAS"]["default"] == "2"
+
+
+@pytest.mark.parametrize("min_replicas, max_replicas, ok", [
+    ("1", "1", True), ("0", "3", True), ("1", "0", False), ("0", "0", False),
+])
+def test_keda_step_rejects_a_ceiling_below_the_floor(tmp_path, min_replicas, max_replicas, ok):
+    script = guide.emit_script(
+        DATA, ["env", "deploy.keda"],
+        {"REPO_ROOT": str(REPO_ROOT), "KEDA_MIN_REPLICAS": min_replicas, "KEDA_MAX_REPLICAS": max_replicas},
+        contexts={"ci"},
+    )
+    stubs = 'kubectl() { :; }\n'
+    result = subprocess.run(["bash", "-c", stubs + script], capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == ok, result.stderr
+    if not ok:
+        assert "KEDA_MAX_REPLICAS must be at least 1" in result.stderr

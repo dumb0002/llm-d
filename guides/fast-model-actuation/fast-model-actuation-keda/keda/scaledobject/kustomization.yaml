@@ -29,12 +29,13 @@ patches:
       - op: replace
         path: /spec/scaleTargetRef/name
         value: fma-requester
+      # Filled by envsubst.
       - op: replace
         path: /spec/minReplicaCount
-        value: 0
+        value: ${KEDA_MIN_REPLICAS}
       - op: replace
         path: /spec/maxReplicaCount
-        value: 2
+        value: ${KEDA_MAX_REPLICAS}
       # Seconds of zero demand before KEDA scales to 0 (that direction only;
       # scale-up from 0 is governed by the trigger's activation threshold).
       - op: replace
