@@ -227,10 +227,10 @@ def test_scaledobjects_scale_each_requester_on_its_pools_queue(min_replicas, max
         assert spec["scaleTargetRef"]["name"] == f"fma-requester-{model}"
         assert spec["minReplicaCount"] == int(min_replicas)
         assert spec["maxReplicaCount"] == int(max_replicas)
-        assert spec["cooldownPeriod"] == 30
+        assert spec["cooldownPeriod"] == 10
         # The scale-down window the guide's 240s scale-to-zero wait budgets for.
         behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
-        assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 30
+        assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 10
         assert behavior["scaleUp"]["stabilizationWindowSeconds"] == 0
         (trigger,) = spec["triggers"]
         assert trigger["metadata"]["query"].strip() == (

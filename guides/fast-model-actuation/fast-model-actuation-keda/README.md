@@ -28,7 +28,7 @@ requester pod -> launcher pod (vLLM: MODEL_B awake, MODEL_A asleep)
 | Request routing          | IPP (`base-model-to-header`) + one `HTTPRoute` per model      |
 | Router                   | llm-d-router-gateway, one release per model (EPP `flowControl` enabled) |
 | Requester replicas       | Per model: `KEDA_MIN_REPLICAS` (default 1; 0 = scale-from-zero) … `KEDA_MAX_REPLICAS` (default 2) |
-| Scaling delays           | Scale-up: none; scale-to-zero: `cooldownPeriod: 30` + HPA 30s stabilization (shortened for the guide) |
+| Scaling delays           | Scale-up: none; scale-down: HPA 10s stabilization, plus `cooldownPeriod: 10` to reach 0 (shortened for demos) |
 | Launchers                | `LAUNCHER_COUNT` (default 2) per node chosen by `PLACEMENT`, up to 2 vLLM instances each |
 | GPUs per requester pod   | 1                                                            |
 | Scale metric             | `KEDA_METRIC`: `running` (default) = `llm_d_epp_request_running` per model, `KEDA_RUNNING_TARGET` (default 8) per replica; `queue` = `llm_d_epp_flow_control_queue_size` per pool, threshold `1` |
@@ -392,7 +392,7 @@ One `ScaledObject` per model, querying Thanos Querier. `KEDA_METRIC` picks the t
 
 The `ScaledObject`s are `fast-model-actuation-keda-model-a` and `-model-b`, scaling `fma-requester-model-a` and `-model-b`. Scale-up has no stabilization delay.
 
-Replicas range from `KEDA_MIN_REPLICAS` to `KEDA_MAX_REPLICAS`, one GPU each. With `KEDA_MIN_REPLICAS=0` the idle requesters scale to zero (about a minute) and their vLLM instances sleep.
+Replicas range from `KEDA_MIN_REPLICAS` to `KEDA_MAX_REPLICAS`, one GPU each. With `KEDA_MIN_REPLICAS=0` the idle requesters scale to zero (about 30 s) and their vLLM instances sleep.
 
 <!-- guide:deploy.keda start -->
 ```bash

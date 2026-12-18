@@ -257,7 +257,7 @@ deploy:
         done
     # Reaching 0 is what proves the metric pipeline works -- Ready only means KEDA
     # accepted the trigger. Budget covers cooldownPeriod + the HPA's scaleDown
-    # stabilization window (30s each) plus polling slack.
+    # stabilization window (10s each) plus polling slack.
     - when: {KEDA_MIN_REPLICAS: ["0"]}
       run: |
         for slot in model-a model-b; do

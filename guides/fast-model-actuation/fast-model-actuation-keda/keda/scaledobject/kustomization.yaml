@@ -40,12 +40,12 @@ patches:
       # scale-up from 0 is governed by the trigger's activation threshold).
       - op: replace
         path: /spec/cooldownPeriod
-        value: 30
+        value: 10
       # The HPA's own scale-down delay, which applies before cooldownPeriod is
-      # even reached. Both must be short or the wait stays minutes long.
+      # even reached. Above 0 so a brief dip in the metric keeps its replicas.
       - op: replace
         path: /spec/advanced/horizontalPodAutoscalerConfig/behavior/scaleDown/stabilizationWindowSeconds
-        value: 30
+        value: 10
       # No scale-up delay: new requesters start as soon as KEDA asks.
       - op: replace
         path: /spec/advanced/horizontalPodAutoscalerConfig/behavior/scaleUp/stabilizationWindowSeconds
