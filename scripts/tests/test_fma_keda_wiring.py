@@ -514,9 +514,11 @@ def test_running_metric_scales_each_requester_on_its_models_in_flight_requests()
     for slot, var in MODEL_VARS.items():
         name = f"fast-model-actuation-keda-{slot}"
         (trigger,) = scaled[name]["spec"]["triggers"]
-        assert trigger["metadata"]["query"].strip() == (
-            f'sum(llm_d_epp_request_running{{namespace="example-ns", model_name="{models[var]}"}})'
-        )
+        selector = f'namespace="example-ns", model_name="{models[var]}"'
+        assert trigger["metadata"]["query"].split() == (
+            f"(sum(llm_d_epp_request_running{{{selector}}}) or vector(0))"
+            f" + (sum(llm_d_epp_flow_control_queue_size{{{selector}}}) or vector(0))"
+        ).split()
         assert trigger["metadata"]["threshold"] == "5"
         assert trigger["metricType"] == "AverageValue"
         # Everything else (target, bounds, auth) matches the queue ScaledObject.
@@ -552,3 +554,66 @@ def test_keda_step_rejects_a_bad_running_target(target, ok):
 
 def test_keda_metric_defaults_to_running_requests():
     assert DATA["env"]["static"]["KEDA_METRIC"]["default"] == "running"
+
+
+def _run_phases(tmp_path: Path, env: dict[str, str]) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run demo/phases.sh with kubectl stubbed; return the result and the log of
+    phase markers and inference-perf Job applies/deletes."""
+    if not shutil.which("envsubst"):
+        pytest.skip("envsubst is required to render the inference-perf Job")
+    log = tmp_path / "log"
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "kubectl").write_text(f"""#!/usr/bin/env bash
+case "$1" in
+  apply) awk '/^kind: Job/ {{j=1}} j && /^  name:/ {{print "apply " $2; exit}}' >> {log} ;;
+  delete) [ "$2" = pod ] && echo "delete-pod ${{@: -1}}" >> {log} || echo "delete $3" >> {log} ;;
+  get) echo 'launcher-b {{"options":"x","annotations":{{"isc-name":"fma-isc-model-b"}}}}' ;;
+esac
+""")
+    (stub / "sleep").write_text("#!/bin/sh\n")
+    for f in stub.iterdir():
+        f.chmod(0o755)
+    envsubst_dir = Path(shutil.which("envsubst")).parent
+    base = {"PATH": f"{stub}:{envsubst_dir}:/usr/bin:/bin", "NAMESPACE": "ns", "GATEWAY_HOST": "gw",
+            "MODEL_A": "org/a", "MODEL_B": "org/b"}
+    with log.open("a") as out:  # phase markers interleave with the stub's log
+        result = subprocess.run(
+            ["bash", str(GUIDE_DIR / "demo" / "phases.sh")], env=base | env,
+            stdout=out, stderr=subprocess.PIPE, text=True, timeout=60,
+        )
+    return result, log.read_text().splitlines()
+
+
+def test_demo_phases_run_one_job_per_wanted_replica(tmp_path):
+    result, log = _run_phases(tmp_path, {})
+    assert result.returncode == 0, result.stderr
+    assert "delete-pod launcher-b" in log
+    # Replay the log: live Jobs per model at the end of each phase.
+    live: set[str] = set()
+    per_phase = []
+    for line in log + ["== end"]:
+        if line.startswith("=="):
+            per_phase.append({m: sum(j.startswith(f"inference-perf-{m}-") for j in live) for m in MODELS})
+        elif line.startswith("apply "):
+            live.add(line.split()[1])
+        elif line.startswith("delete "):
+            live.discard(line.split()[1])
+    # Before phase 1, after phases 1-3, then after the final teardown.
+    assert per_phase[1:] == [
+        {"model-a": 7, "model-b": 0},
+        {"model-a": 2, "model-b": 5},
+        {"model-a": 5, "model-b": 2},
+        {"model-a": 0, "model-b": 0},
+    ]
+    # Phase 3: model-b shrinks before model-a grows.
+    phase3 = log[log.index(next(x for x in log if x.startswith("== phase 3"))):]
+    first_b_delete = next(i for i, x in enumerate(phase3) if x == "delete inference-perf-model-b-3")
+    first_a_grow = next(i for i, x in enumerate(phase3) if x == "apply inference-perf-model-a-3")
+    assert first_b_delete < first_a_grow
+
+
+def test_demo_phases_rejects_mismatched_phase_lists(tmp_path):
+    result, _ = _run_phases(tmp_path, {"A_PHASES": "7 2", "B_PHASES": "0 5 2"})
+    assert result.returncode != 0
+    assert "same length" in result.stderr

@@ -1,5 +1,7 @@
-# ../keda with each ScaledObject on llm_d_epp_request_running: in-flight
-# requests for its model in this namespace, KEDA_RUNNING_TARGET per replica (envsubst).
+# ../keda with each ScaledObject on llm_d_epp_request_running plus
+# llm_d_epp_flow_control_queue_size: requests in flight or queued for its model
+# in this namespace, KEDA_RUNNING_TARGET per replica (envsubst). The queued
+# requests let a model scale up from zero. `or vector(0)`: idle series are absent.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -18,7 +20,8 @@ patches:
       - op: replace
         path: /spec/triggers/0/metadata/query
         value: |
-          sum(llm_d_epp_request_running{namespace="${NAMESPACE}", model_name="${MODEL_A}"})
+          (sum(llm_d_epp_request_running{namespace="${NAMESPACE}", model_name="${MODEL_A}"}) or vector(0))
+          + (sum(llm_d_epp_flow_control_queue_size{namespace="${NAMESPACE}", model_name="${MODEL_A}"}) or vector(0))
       - op: replace
         path: /spec/triggers/0/metadata/threshold
         value: ${KEDA_RUNNING_TARGET_JSON}
@@ -34,7 +37,8 @@ patches:
       - op: replace
         path: /spec/triggers/0/metadata/query
         value: |
-          sum(llm_d_epp_request_running{namespace="${NAMESPACE}", model_name="${MODEL_B}"})
+          (sum(llm_d_epp_request_running{namespace="${NAMESPACE}", model_name="${MODEL_B}"}) or vector(0))
+          + (sum(llm_d_epp_flow_control_queue_size{namespace="${NAMESPACE}", model_name="${MODEL_B}"}) or vector(0))
       - op: replace
         path: /spec/triggers/0/metadata/threshold
         value: ${KEDA_RUNNING_TARGET_JSON}

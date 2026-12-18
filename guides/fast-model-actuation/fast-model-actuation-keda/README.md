@@ -486,13 +486,14 @@ kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPAC
 
 ### 3. Generate Load with inference-perf
 
-Run an [inference-perf](https://github.com/kubernetes-sigs/inference-perf) Job per model against the Gateway (the nightlies run the same tool through [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark) with `--harness inference-perf`). The load follows llm-d-benchmark's [`shared_prefix_synthetic_heavy`](https://github.com/llm-d/llm-d-benchmark/blob/main/workload/profiles/inference-perf/shared_prefix_synthetic_heavy.yaml.in) profile: 0.5 req/s for 120 s, then 2 req/s for 300 s, with 4000-token shared prefixes:
+Run an [inference-perf](https://github.com/kubernetes-sigs/inference-perf) Job per model against the Gateway (the nightlies run the same tool through [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark) with `--harness inference-perf`). Each Job keeps `CONCURRENCY` requests in flight until `NUM_REQUESTS` complete, with the shared-prefix data of llm-d-benchmark's [`shared_prefix_synthetic_heavy`](https://github.com/llm-d/llm-d-benchmark/blob/main/workload/profiles/inference-perf/shared_prefix_synthetic_heavy.yaml.in) profile (4000-token shared prefixes):
 
 <!-- llm-d-cicd:skip start -->
 ```bash
+export CONCURRENCY=8 NUM_REQUESTS=200
 for slot in model-a model-b; do
   [ "${slot}" = model-a ] && MODEL=${MODEL_A} || MODEL=${MODEL_B}
-  SLOT=${slot} MODEL=${MODEL} envsubst '${SLOT} ${MODEL} ${GATEWAY_HOST}' \
+  SLOT=${slot} MODEL=${MODEL} envsubst '${SLOT} ${MODEL} ${GATEWAY_HOST} ${CONCURRENCY} ${NUM_REQUESTS}' \
     < ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/inference-perf.yaml \
     | kubectl apply -n ${NAMESPACE} -f -
 done
@@ -508,6 +509,46 @@ Delete the Jobs:
 <!-- llm-d-cicd:skip start -->
 ```bash
 kubectl delete job,configmap -l app=inference-perf -n ${NAMESPACE}
+```
+<!-- llm-d-cicd:skip end -->
+
+## Demo: Warm and Hot Starts
+
+[`demo/phases.sh`](./demo/phases.sh) walks the GPUs through three phases (uppercase awake, lowercase asleep; 7 GPUs):
+
+| Phase | GPUs | Shows |
+| ----- | ---- | ----- |
+| 1 | `A  A  A  A  A  A  A` | Model A on every GPU |
+| 2 | `A  A  aB aB aB aB aB` | Warm start: model B starts in launchers holding a sleeping A |
+| 3 | `A  A  Ab Ab Ab aB aB` | Hot start: model A wakes on the GPUs model B freed |
+
+Each phase runs one inference-perf Job of `KEDA_RUNNING_TARGET` concurrent requests per replica wanted, so KEDA scales each model to that count. Models that shrink go first, then the script waits `SETTLE_SECONDS` before the others grow. Before phase 1 it deletes the launcher holding model B's sleeping instance, so every phase-2 start of B is warm.
+
+Deploy with the GPUs of one node and these settings:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export PLACEMENT=nodes PLACEMENT_NODES=<gpu-node>
+export LAUNCHER_COUNT=7 MODEL_CACHE=pvc
+export KEDA_METRIC=running KEDA_RUNNING_TARGET=8 KEDA_MIN_REPLICAS=0 KEDA_MAX_REPLICAS=7
+```
+<!-- llm-d-cicd:skip end -->
+
+Run the phases (`A_PHASES` and `B_PHASES` are replicas per phase; adjust them to the GPUs available):
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export A_PHASES="7 2 5" B_PHASES="0 5 2" PHASE_SECONDS=300 SETTLE_SECONDS=45
+${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/demo/phases.sh
+```
+<!-- llm-d-cicd:skip end -->
+
+Watch the GPUs and the start type of each requester:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+kubectl get pods -n ${NAMESPACE} -o wide -w
+kubectl logs deployment/fma-dual-pods-controller -n ${NAMESPACE} -f | grep -E -i 'wake|create'
 ```
 <!-- llm-d-cicd:skip end -->
 

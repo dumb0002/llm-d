@@ -1,5 +1,7 @@
-# inference-perf load for one model through the Gateway, using llm-d-benchmark's
-# inference-perf/shared_prefix_synthetic_heavy profile. envsubst: SLOT, MODEL, GATEWAY_HOST.
+# inference-perf load for one model through the Gateway: CONCURRENCY requests in
+# flight until NUM_REQUESTS complete, with the shared-prefix data of
+# llm-d-benchmark's inference-perf/shared_prefix_synthetic_heavy profile.
+# envsubst: SLOT, MODEL, GATEWAY_HOST, CONCURRENCY, NUM_REQUESTS.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -9,13 +11,13 @@ metadata:
 data:
   config.yaml: |
     load:
-      type: constant
+      type: concurrent
       num_workers: 2
+      worker_max_concurrency: 100
+      request_timeout: 600
       stages:
-      - rate: 0.5
-        duration: 120
-      - rate: 2
-        duration: 300
+      - concurrency_level: ${CONCURRENCY}
+        num_requests: ${NUM_REQUESTS}
     api:
       type: completion
       streaming: true
@@ -72,8 +74,8 @@ spec:
                   optional: true
           resources:
             requests:
-              cpu: "2"
-              memory: 4Gi
+              cpu: "1"
+              memory: 2Gi
           volumeMounts:
             - name: config
               mountPath: /etc/config
