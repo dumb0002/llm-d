@@ -507,7 +507,7 @@ def test_modelserver_step_rejects_a_bad_launcher_count(tmp_path, count, ok):
 
 def test_running_metric_scales_each_requester_on_its_models_in_flight_requests():
     models = {"MODEL_A": "example-org/model-one", "MODEL_B": "example-org/model-two",
-              "KEDA_RUNNING_TARGET_JSON": '"5"'}
+              "KEDA_RUNNING_TARGET_JSON": '"5"', "NAMESPACE": "example-ns"}
     queue = _named(_render("keda"), "ScaledObject")
     scaled = _named(_render("keda-running", models), "ScaledObject")
     assert sorted(scaled) == sorted(queue)
@@ -515,7 +515,7 @@ def test_running_metric_scales_each_requester_on_its_models_in_flight_requests()
         name = f"fast-model-actuation-keda-{slot}"
         (trigger,) = scaled[name]["spec"]["triggers"]
         assert trigger["metadata"]["query"].strip() == (
-            f'sum(llm_d_epp_request_running{{model_name="{models[var]}"}})'
+            f'sum(llm_d_epp_request_running{{namespace="example-ns", model_name="{models[var]}"}})'
         )
         assert trigger["metadata"]["threshold"] == "5"
         assert trigger["metricType"] == "AverageValue"

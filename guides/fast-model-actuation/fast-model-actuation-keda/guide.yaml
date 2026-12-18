@@ -248,7 +248,7 @@ deploy:
         # Quoted: KEDA trigger metadata values are strings.
         export KEDA_RUNNING_TARGET_JSON="\"${KEDA_RUNNING_TARGET}\""
         kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda-running \
-          | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
+          | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${NAMESPACE} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
           | kubectl apply -n ${NAMESPACE} -f -
     - run: |
         for slot in model-a model-b; do

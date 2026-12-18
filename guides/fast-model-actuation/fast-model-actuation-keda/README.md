@@ -387,7 +387,7 @@ One `ScaledObject` per model, querying Thanos Querier. `KEDA_METRIC` picks the t
 
 | `KEDA_METRIC`       | Overlay                                               | Query (model-a)                                                            | Target per replica |
 | ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------- | ------------------ |
-| `running` (default) | [`keda-running/`](./keda-running/kustomization.yaml) | `sum(llm_d_epp_request_running{model_name="${MODEL_A}"})`                  | `KEDA_RUNNING_TARGET` in-flight requests |
+| `running` (default) | [`keda-running/`](./keda-running/kustomization.yaml) | `sum(llm_d_epp_request_running{namespace="${NAMESPACE}", model_name="${MODEL_A}"})` | `KEDA_RUNNING_TARGET` in-flight requests |
 | `queue`             | [`keda/`](./keda/kustomization.yaml)                 | `sum(llm_d_epp_flow_control_queue_size{inference_pool="fma-keda-model-a"})` | 1 queued request |
 
 The `ScaledObject`s are `fast-model-actuation-keda-model-a` and `-model-b`, scaling `fma-requester-model-a` and `-model-b`. Scale-up has no stabilization delay.
@@ -410,7 +410,7 @@ kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda \
 # Quoted: KEDA trigger metadata values are strings.
 export KEDA_RUNNING_TARGET_JSON="\"${KEDA_RUNNING_TARGET}\""
 kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/keda-running \
-  | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
+  | envsubst '${KEDA_MIN_REPLICAS} ${KEDA_MAX_REPLICAS} ${NAMESPACE} ${MODEL_A} ${MODEL_B} ${KEDA_RUNNING_TARGET_JSON}' \
   | kubectl apply -n ${NAMESPACE} -f -
 
 for slot in model-a model-b; do
@@ -429,7 +429,7 @@ kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPAC
 <!-- guide:deploy.keda end -->
 
 > [!NOTE]
-> Queries match `model_name` or `inference_pool` across namespaces; run one copy per cluster or add a `namespace` label to the queries in `keda-running/kustomization.yaml` or `keda/models/<slot>/kustomization.yaml`.
+> The `queue` queries match `inference_pool` across namespaces; run one copy per cluster or add a `namespace` label in `keda/models/<slot>/kustomization.yaml`. The `running` queries are limited to `${NAMESPACE}`.
 
 ## Verification
 
