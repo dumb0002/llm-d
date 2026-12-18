@@ -1,5 +1,5 @@
-# inference-perf load for one model through the Gateway.
-# envsubst: SLOT, MODEL, GATEWAY_HOST, RATE, DURATION.
+# inference-perf load for one model through the Gateway, using llm-d-benchmark's
+# inference-perf/shared_prefix_synthetic_heavy profile. envsubst: SLOT, MODEL, GATEWAY_HOST.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,10 +10,12 @@ data:
   config.yaml: |
     load:
       type: constant
-      num_workers: 4
+      num_workers: 2
       stages:
-      - rate: ${RATE}
-        duration: ${DURATION}
+      - rate: 0.5
+        duration: 120
+      - rate: 2
+        duration: 300
     api:
       type: completion
       streaming: true
@@ -25,23 +27,18 @@ data:
     tokenizer:
       pretrained_model_name_or_path: ${MODEL}
     data:
-      type: random
-      input_distribution:
-        min: 100
-        max: 1000
-        mean: 500
-        std_dev: 200
-        total_count: 1000
-      output_distribution:
-        min: 50
-        max: 300
-        mean: 150
-        std_dev: 50
-        total_count: 1000
+      type: shared_prefix
+      shared_prefix:
+        num_groups: 32
+        num_prompts_per_group: 32
+        system_prompt_len: 4000
+        question_len: 256
+        output_len: 256
     report:
       request_lifecycle:
         summary: true
         per_stage: true
+        per_request: true
 ---
 apiVersion: batch/v1
 kind: Job

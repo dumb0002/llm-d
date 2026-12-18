@@ -467,14 +467,13 @@ kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPAC
 
 ### 3. Generate Load with inference-perf
 
-Run an [inference-perf](https://github.com/kubernetes-sigs/inference-perf) Job per model against the Gateway (the nightlies run the same tool through [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark) with `--harness inference-perf`). `RATE` is requests per second and `DURATION` is in seconds:
+Run an [inference-perf](https://github.com/kubernetes-sigs/inference-perf) Job per model against the Gateway (the nightlies run the same tool through [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark) with `--harness inference-perf`). The load follows llm-d-benchmark's [`shared_prefix_synthetic_heavy`](https://github.com/llm-d/llm-d-benchmark/blob/main/workload/profiles/inference-perf/shared_prefix_synthetic_heavy.yaml.in) profile: 0.5 req/s for 120 s, then 2 req/s for 300 s, with 4000-token shared prefixes:
 
 <!-- llm-d-cicd:skip start -->
 ```bash
-export RATE=2 DURATION=120
 for slot in model-a model-b; do
   [ "${slot}" = model-a ] && MODEL=${MODEL_A} || MODEL=${MODEL_B}
-  SLOT=${slot} MODEL=${MODEL} envsubst '${SLOT} ${MODEL} ${GATEWAY_HOST} ${RATE} ${DURATION}' \
+  SLOT=${slot} MODEL=${MODEL} envsubst '${SLOT} ${MODEL} ${GATEWAY_HOST}' \
     < ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/inference-perf.yaml \
     | kubectl apply -n ${NAMESPACE} -f -
 done
