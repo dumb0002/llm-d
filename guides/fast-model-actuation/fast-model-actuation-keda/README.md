@@ -465,6 +465,34 @@ kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPAC
 > [!NOTE]
 > A scale-up wakes the sleeping instance (hot start) only if the requester gets the same GPU; otherwise it is a warm start ([benchmark](./benchmark-results/qwen3-32b-h100/README.md#queue-based-autoscaling)).
 
+### 3. Generate Load with inference-perf
+
+Run an [inference-perf](https://github.com/kubernetes-sigs/inference-perf) Job per model against the Gateway (the nightlies run the same tool through [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark) with `--harness inference-perf`). `RATE` is requests per second and `DURATION` is in seconds:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+export RATE=2 DURATION=120
+for slot in model-a model-b; do
+  [ "${slot}" = model-a ] && MODEL=${MODEL_A} || MODEL=${MODEL_B}
+  SLOT=${slot} MODEL=${MODEL} envsubst '${SLOT} ${MODEL} ${GATEWAY_HOST} ${RATE} ${DURATION}' \
+    < ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/inference-perf.yaml \
+    | kubectl apply -n ${NAMESPACE} -f -
+done
+kubectl wait --for=condition=complete job/inference-perf-model-a job/inference-perf-model-b \
+  -n ${NAMESPACE} --timeout=1800s
+kubectl logs job/inference-perf-model-a -n ${NAMESPACE} | tail -40
+kubectl logs job/inference-perf-model-b -n ${NAMESPACE} | tail -40
+```
+<!-- llm-d-cicd:skip end -->
+
+Delete the Jobs:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+kubectl delete job,configmap -l app=inference-perf -n ${NAMESPACE}
+```
+<!-- llm-d-cicd:skip end -->
+
 ## Cleanup
 
 > [!WARNING]
@@ -506,10 +534,3 @@ kubectl delete crd inferenceserverconfigs.fma.llm-d.ai launcherconfigs.fma.llm-d
 ```
 <!-- llm-d-cicd:skip end -->
 <!-- guide:cleanup end -->
-
-## Benchmarking Reports
-
-Single-model reports comparing EPP + KEDA without FMA against FMA warm and hot starts:
-
-- [Qwen/Qwen3-14B on H100 and vLLM](./benchmark-results/qwen3-14b-h100/README.md) — queue-based autoscaling trigger
-- [Qwen/Qwen3-32B on H100 and vLLM](./benchmark-results/qwen3-32b-h100/README.md) — saturation-based and queue-based autoscaling triggers

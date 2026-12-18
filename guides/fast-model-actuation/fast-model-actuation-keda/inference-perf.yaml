@@ -1,0 +1,92 @@
+# inference-perf load for one model through the Gateway.
+# envsubst: SLOT, MODEL, GATEWAY_HOST, RATE, DURATION.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-perf-${SLOT}
+  labels:
+    app: inference-perf
+data:
+  config.yaml: |
+    load:
+      type: constant
+      num_workers: 4
+      stages:
+      - rate: ${RATE}
+        duration: ${DURATION}
+    api:
+      type: completion
+      streaming: true
+    server:
+      type: vllm
+      model_name: ${MODEL}
+      base_url: http://${GATEWAY_HOST}
+      ignore_eos: true
+    tokenizer:
+      pretrained_model_name_or_path: ${MODEL}
+    data:
+      type: random
+      input_distribution:
+        min: 100
+        max: 1000
+        mean: 500
+        std_dev: 200
+        total_count: 1000
+      output_distribution:
+        min: 50
+        max: 300
+        mean: 150
+        std_dev: 50
+        total_count: 1000
+    report:
+      request_lifecycle:
+        summary: true
+        per_stage: true
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: inference-perf-${SLOT}
+  labels:
+    app: inference-perf
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: inference-perf
+    spec:
+      containers:
+        - name: inference-perf
+          image: quay.io/inference-perf/inference-perf:v0.6.0
+          command: ["inference-perf"]
+          args: ["--config_file", "/etc/config/config.yaml"]
+          workingDir: /work
+          env:
+            - name: RAYON_NUM_THREADS
+              value: "2"
+            - name: HF_HOME
+              value: /work/hf
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: llm-d-hf-token
+                  key: HF_TOKEN
+                  optional: true
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/config
+              readOnly: true
+            - name: work
+              mountPath: /work
+      restartPolicy: Never
+      volumes:
+        - name: config
+          configMap:
+            name: inference-perf-${SLOT}
+        - name: work
+          emptyDir: {}
