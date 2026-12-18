@@ -446,6 +446,9 @@ export GATEWAY_HOST=$(kubectl get gateway llm-d-inference-gateway -n ${NAMESPACE
 
 One request per model through the Gateway; each must return HTTP 200 from the model it named. With `KEDA_MIN_REPLICAS=0` each request first scales its pool up from zero.
 
+> [!NOTE]
+> If a model is already scaled to zero, its request can fail with HTTP 503 (`no healthy upstream`): the EPP can pick the new pod before the Gateway has it as an endpoint. Re-run the step once the requester is ready (`kubectl get deployment fma-requester-model-a fma-requester-model-b -n ${NAMESPACE}`).
+
 <!-- guide:verify.tests.request start -->
 ```bash
 kubectl run curl-test --rm -i --restart=Never \
