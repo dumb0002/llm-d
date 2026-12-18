@@ -555,6 +555,53 @@ kubectl logs deployment/fma-dual-pods-controller -n ${NAMESPACE} -f | grep -E -i
 ```
 <!-- llm-d-cicd:skip end -->
 
+## Grafana (optional)
+
+[`observability/`](./observability/kustomization.yaml) creates a Grafana instance for `${NAMESPACE}` through the cluster's Grafana Operator: a Thanos Querier data source limited to this namespace (tenancy port 9092, `view` on the namespace) and the `llm-d-router`, `llm-d-single-model-overview` and `llm-d-vllm-overview` dashboards. Requires the Grafana Operator (`grafanas.grafana.integreatly.org`) and OpenShift User Workload Monitoring.
+
+Load the dashboard JSON (server-side: the single-model dashboard exceeds the client-side apply annotation limit):
+
+<!-- llm-d-cicd:skip start -->
+```bash
+DASHBOARDS=${REPO_ROOT}/guides/recipes/observability/grafana/dashboards
+kubectl create configmap fma-keda-dashboards -n ${NAMESPACE} \
+  --from-file=${DASHBOARDS}/llm-d-router.json \
+  --from-file=${DASHBOARDS}/llm-d-single-model-overview.json \
+  --from-file=${DASHBOARDS}/llm-d-vllm-overview.json \
+  --dry-run=client -o yaml | kubectl apply --server-side -f -
+```
+<!-- llm-d-cicd:skip end -->
+
+Create Grafana, the data source and the dashboards:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+kubectl kustomize ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/observability \
+  | envsubst '${NAMESPACE}' \
+  | kubectl apply -n ${NAMESPACE} -f -
+kubectl get grafana fma-keda-grafana -n ${NAMESPACE}
+```
+<!-- llm-d-cicd:skip end -->
+
+Open it (user `admin`):
+
+<!-- llm-d-cicd:skip start -->
+```bash
+echo "https://$(kubectl get route fma-keda-grafana-route -n ${NAMESPACE} -o jsonpath='{.spec.host}')"
+kubectl get secret fma-keda-grafana-admin-credentials -n ${NAMESPACE} \
+  -o jsonpath='{.data.GF_SECURITY_ADMIN_PASSWORD}' | base64 -d; echo
+```
+<!-- llm-d-cicd:skip end -->
+
+Remove it:
+
+<!-- llm-d-cicd:skip start -->
+```bash
+kubectl delete -n ${NAMESPACE} -k ${REPO_ROOT}/guides/fast-model-actuation/${GUIDE_NAME}/observability --ignore-not-found=true
+kubectl delete configmap fma-keda-dashboards -n ${NAMESPACE} --ignore-not-found=true
+```
+<!-- llm-d-cicd:skip end -->
+
 ## Cleanup
 
 > [!WARNING]

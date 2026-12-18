@@ -625,3 +625,32 @@ def test_demo_phases_rejects_mismatched_phase_lists(tmp_path):
     result, _ = _run_phases(tmp_path, {"A_PHASES": "7 2", "B_PHASES": "0 5 2"})
     assert result.returncode != 0
     assert "same length" in result.stderr
+
+
+def test_grafana_reads_only_this_namespace_and_loads_repo_dashboards():
+    # ${token} stays for the Grafana Operator; substituted here only so the
+    # render check (no leftover placeholders) applies to everything else.
+    docs = _render("observability", {"NAMESPACE": "example-ns", "token": "TOKEN"})
+    (grafana,) = _named(docs, "Grafana").values()
+    selector = grafana["metadata"]["labels"]
+    (source,) = _named(docs, "GrafanaDatasource").values()
+    assert source["spec"]["instanceSelector"]["matchLabels"].items() <= selector.items()
+    ds = source["spec"]["datasource"]
+    assert ds["url"] == "https://thanos-querier.openshift-monitoring.svc.cluster.local:9092"
+    assert ds["jsonData"]["customQueryParameters"] == "namespace=example-ns"
+    # The operator fills ${token} from the token Secret of a view-only account.
+    assert ds["secureJsonData"]["httpHeaderValue1"] == "Bearer TOKEN"
+    (ref,) = source["spec"]["valuesFrom"]
+    secret = _named(docs, "Secret")[ref["valueFrom"]["secretKeyRef"]["name"]]
+    account = secret["metadata"]["annotations"]["kubernetes.io/service-account.name"]
+    (binding,) = _named(docs, "RoleBinding").values()
+    assert binding["roleRef"]["name"] == "view"
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": account, "namespace": "example-ns"}]
+    dashboards = _named(docs, "GrafanaDashboard")
+    assert dashboards
+    repo_dashboards = REPO_ROOT / "guides" / "recipes" / "observability" / "grafana" / "dashboards"
+    for dash in dashboards.values():
+        spec = dash["spec"]
+        assert spec["instanceSelector"]["matchLabels"].items() <= selector.items()
+        assert (repo_dashboards / spec["configMapRef"]["key"]).is_file()
+        assert spec["datasources"] == [{"inputName": "DS_PROMETHEUS", "datasourceName": ds["name"]}]

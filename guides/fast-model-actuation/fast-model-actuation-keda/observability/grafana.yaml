@@ -1,0 +1,25 @@
+apiVersion: grafana.integreatly.org/v1beta1
+kind: Grafana
+metadata:
+  name: fma-keda-grafana
+  labels:
+    dashboards: fma-keda-grafana
+spec:
+  version: 12.1.1
+  config:
+    log:
+      mode: console
+    auth:
+      disable_login_form: "false"
+  # Admin credentials: the operator's fma-keda-grafana-admin-credentials Secret.
+  route:
+    spec:
+      port:
+        targetPort: grafana
+      tls:
+        termination: edge
+        insecureEdgeTerminationPolicy: Redirect
+      to:
+        kind: Service
+        name: fma-keda-grafana-service
+        weight: 100

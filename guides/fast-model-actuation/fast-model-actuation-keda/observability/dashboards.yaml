@@ -1,0 +1,48 @@
+# Dashboard JSON from the fma-keda-dashboards ConfigMap (see the README).
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: fma-keda-router
+spec:
+  instanceSelector:
+    matchLabels:
+      dashboards: fma-keda-grafana
+  resyncPeriod: 5m
+  configMapRef:
+    name: fma-keda-dashboards
+    key: llm-d-router.json
+  datasources:
+    - inputName: DS_PROMETHEUS
+      datasourceName: Thanos (${NAMESPACE})
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: fma-keda-single-model
+spec:
+  instanceSelector:
+    matchLabels:
+      dashboards: fma-keda-grafana
+  resyncPeriod: 5m
+  configMapRef:
+    name: fma-keda-dashboards
+    key: llm-d-single-model-overview.json
+  datasources:
+    - inputName: DS_PROMETHEUS
+      datasourceName: Thanos (${NAMESPACE})
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: fma-keda-vllm
+spec:
+  instanceSelector:
+    matchLabels:
+      dashboards: fma-keda-grafana
+  resyncPeriod: 5m
+  configMapRef:
+    name: fma-keda-dashboards
+    key: llm-d-vllm-overview.json
+  datasources:
+    - inputName: DS_PROMETHEUS
+      datasourceName: Thanos (${NAMESPACE})

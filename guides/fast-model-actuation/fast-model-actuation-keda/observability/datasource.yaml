@@ -1,0 +1,55 @@
+# Thanos Querier's tenancy port answers only for the namespace in the
+# `namespace` query parameter, to a token with `view` on that namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fma-keda-grafana-datasource
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: fma-keda-grafana-datasource-token
+  annotations:
+    kubernetes.io/service-account.name: fma-keda-grafana-datasource
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fma-keda-grafana-datasource-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: fma-keda-grafana-datasource
+    namespace: ${NAMESPACE}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDatasource
+metadata:
+  name: fma-keda-thanos
+spec:
+  instanceSelector:
+    matchLabels:
+      dashboards: fma-keda-grafana
+  datasource:
+    name: Thanos (${NAMESPACE})
+    type: prometheus
+    access: proxy
+    isDefault: true
+    url: https://thanos-querier.openshift-monitoring.svc.cluster.local:9092
+    jsonData:
+      customQueryParameters: namespace=${NAMESPACE}
+      httpHeaderName1: Authorization
+      timeInterval: 15s
+      tlsSkipVerify: true
+    secureJsonData:
+      httpHeaderValue1: "Bearer ${token}"
+  valuesFrom:
+    - targetPath: secureJsonData.httpHeaderValue1
+      valueFrom:
+        secretKeyRef:
+          name: fma-keda-grafana-datasource-token
+          key: token
