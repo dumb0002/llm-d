@@ -638,6 +638,7 @@ def test_grafana_reads_only_this_namespace_and_loads_repo_dashboards():
     ds = source["spec"]["datasource"]
     assert ds["url"] == "https://thanos-querier.openshift-monitoring.svc.cluster.local:9092"
     assert ds["jsonData"]["customQueryParameters"] == "namespace=example-ns"
+    assert ds["jsonData"]["httpMethod"] == "GET"  # the tenancy port rejects POST
     # The operator fills ${token} from the token Secret of a view-only account.
     assert ds["secureJsonData"]["httpHeaderValue1"] == "Bearer TOKEN"
     (ref,) = source["spec"]["valuesFrom"]

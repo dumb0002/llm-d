@@ -1,5 +1,6 @@
 # Thanos Querier's tenancy port answers only for the namespace in the
-# `namespace` query parameter, to a token with `view` on that namespace.
+# `namespace` query parameter, to a token with `view` on that namespace, and
+# only to GET: it rejects Grafana's default POST queries with 403.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -42,6 +43,7 @@ spec:
     url: https://thanos-querier.openshift-monitoring.svc.cluster.local:9092
     jsonData:
       customQueryParameters: namespace=${NAMESPACE}
+      httpMethod: GET
       httpHeaderName1: Authorization
       timeInterval: 15s
       tlsSkipVerify: true
